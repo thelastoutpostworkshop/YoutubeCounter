@@ -4,7 +4,7 @@
 #include <Preferences.h>        // Included with Espressif ESP32 Core - Tested with version 3.0.7
 #include <SimpleRotary.h>       // Install with the library manager in the Arduino IDE - Tested with version 1.1.3
 #include "counterWeb.h"
-#include <TFT_eSPI.h>           // Install with the library manager in the Arduino IDE - Tested with version 2.5.43 Driver to use : ILI9488
+#include <Arduino_GFX_Library.h> // GFX Library for Arduino
 #include "mp3tf16p.h"
 #include "scheduler.h"
 #include "interface.h"
@@ -23,7 +23,16 @@ const int gainSubscriberPixel = 0;
 Adafruit_NeoPixel pixels(PIXELSCOUNT, PIXELSPIN, NEO_GRB + NEO_KHZ800);
 
 // Display
-TFT_eSPI tft = TFT_eSPI();
+constexpr int8_t tftDc = 2;
+constexpr int8_t tftCs = 15;
+constexpr int8_t tftSck = 18;
+constexpr int8_t tftMosi = 23;
+constexpr int8_t tftMiso = 19;
+constexpr int8_t tftReset = 4;
+constexpr int32_t tftSpiFrequency = 27000000;
+constexpr uint8_t tftRotation = 3;
+Arduino_ESP32SPI displayBus(tftDc, tftCs, tftSck, tftMosi, tftMiso);
+Arduino_ILI9488_18bit tft(&displayBus, tftReset, tftRotation);
 
 // MP3 Player
 #define RXPIN 16
@@ -47,8 +56,15 @@ SimpleRotary rotary(ROTARY_PIN_A, ROTARY_PIN_B, ROTARY_PUSH_BUTTON);
 const GFXfont *aurebeshCounter = &hansolov355pt7b;
 const GFXfont *aurebeshText = &Aurebesh_Bold30pt7b;
 
+// Text positions are measured at the baseline of each custom font.
+constexpr int16_t labelBaseline = 134;
+constexpr int16_t valueBaseline = 214;
+constexpr int16_t subscriberBaselineOffset = 5;
+
 // Colors
-const uint32_t counterColor = TFT_WHITE;
+constexpr uint16_t counterColor = RGB565_WHITE;
+constexpr uint16_t labelColor = 0x7BEF;
+constexpr uint16_t tacticalColor = 0x03E0;
 
 // Youtube Statistics
 int currentViewCount = -1;
@@ -85,8 +101,8 @@ void setup()
     prefs.begin("youtube");
     currentVolume = prefs.getInt(volumePreference, 15);
 
-    drawCenteredHorizontalText("Connect", 80, aurebeshText, TFT_DARKGREY);
-    drawCenteredHorizontalText("Wifi", 160, aurebeshText, TFT_DARKGREY);
+    drawCenteredText("Connect", labelBaseline, aurebeshText, labelColor);
+    drawCenteredText("Wifi", valueBaseline, aurebeshText, labelColor);
     initWebServer();
     getYoutubeStatistics(currentSubscriberCount);
     playDarthVadedBreathing();
@@ -192,24 +208,24 @@ void readInterfaceThroughRotaryEncoder(void)
         case VOLUME:
             clearScreen();
             drawTactical();
-            drawCenteredHorizontalText("Volume", 80, aurebeshText, TFT_DARKGREY);
-            drawCenteredHorizontalText(String(currentVolume), 160, aurebeshText, counterColor);
+            drawCenteredText("Volume", labelBaseline, aurebeshText, labelColor);
+            drawCenteredText(String(currentVolume), valueBaseline, aurebeshText, counterColor);
             while (!interface.checkReset() && rotary.push() == 0)
             {
                 rotary_Value = rotary.rotate();
                 switch (rotary_Value)
                 {
                 case 1:
-                    drawCenteredHorizontalText(String(currentVolume), 160, aurebeshText, TFT_BLACK);
+                    drawCenteredText(String(currentVolume), valueBaseline, aurebeshText, RGB565_BLACK);
                     incrementVolume();
-                    drawCenteredHorizontalText(String(currentVolume), 160, aurebeshText, counterColor);
+                    drawCenteredText(String(currentVolume), valueBaseline, aurebeshText, counterColor);
                     mp3.playTrackNumber(volumeChangeFeedback, currentVolume, false);
                     interface.resetTime();
                     break;
                 case 2:
-                    drawCenteredHorizontalText(String(currentVolume), 160, aurebeshText, TFT_BLACK);
+                    drawCenteredText(String(currentVolume), valueBaseline, aurebeshText, RGB565_BLACK);
                     decrementVolume();
-                    drawCenteredHorizontalText(String(currentVolume), 160, aurebeshText, counterColor);
+                    drawCenteredText(String(currentVolume), valueBaseline, aurebeshText, counterColor);
                     mp3.playTrackNumber(volumeChangeFeedback, currentVolume, false);
                     interface.resetTime();
                     break;
@@ -226,8 +242,8 @@ void readInterfaceThroughRotaryEncoder(void)
 //
 void initDisplay(void)
 {
-    tft.begin();
-    tft.setRotation(3);
+    tft.begin(tftSpiFrequency);
+    tft.setTextWrap(false);
     clearScreen();
 }
 
@@ -236,29 +252,29 @@ void drawTactical()
     int lineSpacing = tft.width() / 7; // Divide by 7 to get 6 spaces
     for (int i = 1; i <= 6; i++)
     {
-        tft.drawLine(i * lineSpacing, 0, i * lineSpacing, tft.height(), TFT_DARKGREEN);
+        tft.drawLine(i * lineSpacing, 0, i * lineSpacing, tft.height(), tacticalColor);
     }
 
     for (int i = 1; i <= 4; i++)
     {
-        tft.drawCircle(50, tft.height() / 2, i * 50, TFT_DARKGREEN); // Radius is i * 75 to get a maximum radius of 300
+        tft.drawCircle(50, tft.height() / 2, i * 50, tacticalColor); // Radius is i * 75 to get a maximum radius of 300
     }
 
-    tft.drawEllipse(tft.width() / 4, tft.height() / 2, tft.width(), tft.height() / 2, TFT_DARKGREEN);
+    tft.drawEllipse(tft.width() / 4, tft.height() / 2, tft.width(), tft.height() / 2, tacticalColor);
 
-    tft.drawEllipse(tft.width() / 4, tft.height() / 2, tft.width() / 2, tft.height() / 4, TFT_DARKGREEN);
-    tft.drawEllipse(tft.width() / 4, tft.height() / 2, tft.width() / 3, tft.height() / 8, TFT_DARKGREEN);
+    tft.drawEllipse(tft.width() / 4, tft.height() / 2, tft.width() / 2, tft.height() / 4, tacticalColor);
+    tft.drawEllipse(tft.width() / 4, tft.height() / 2, tft.width() / 3, tft.height() / 8, tacticalColor);
 }
 
 void showViewCount(void)
 {
     clearScreen();
     drawTactical();
-    drawCenteredHorizontalText("ViewCount", 80, aurebeshText, TFT_DARKGREY);
-    drawCenteredHorizontalText(String(currentViewCount), 160, aurebeshText, counterColor);
+    drawCenteredText("ViewCount", labelBaseline, aurebeshText, labelColor);
+    drawCenteredText(String(currentViewCount), valueBaseline, aurebeshText, counterColor);
 }
 
-void drawHTTPIndicator(uint32_t color)
+void drawHTTPIndicator(uint16_t color)
 {
     int lineSpacing = tft.width() / 7; // Divide by 7 to get 6 spaces
     for (int i = 1; i <= 6; i++)
@@ -267,38 +283,17 @@ void drawHTTPIndicator(uint32_t color)
     }
 }
 
-void drawCenteredScreenText(const String &text, const GFXfont *f, uint32_t color)
+void drawCenteredText(const String &text, int16_t baseline, const GFXfont *font, uint16_t color)
 {
-    tft.setFreeFont(f);
-
     Serial.println(text);
-
-    int displayWidth = tft.width();
-    int displayHeight = tft.height();
-
-    int textWidth = tft.textWidth(text);
-    int textHeight = 160; // tft.fontHeight();
-
-    int cursorX = (displayWidth - textWidth) / 2;
-    int cursorY = (displayHeight - textHeight) / 2;
-
+    tft.setFont(font);
     tft.setTextColor(color);
-    tft.drawString(text, cursorX, cursorY);
-}
-void drawCenteredHorizontalText(const String &text, int line, const GFXfont *f, uint32_t color)
-{
-    tft.setFreeFont(f);
 
-    Serial.println(text);
-
-    int displayWidth = tft.width();
-
-    int textWidth = tft.textWidth(text);
-
-    int cursorX = (displayWidth - textWidth) / 2;
-
-    tft.setTextColor(color);
-    tft.drawString(text, cursorX, line);
+    int16_t boundsX, boundsY;
+    uint16_t textWidth, textHeight;
+    tft.getTextBounds(text.c_str(), 0, 0, &boundsX, &boundsY, &textWidth, &textHeight);
+    tft.setCursor((tft.width() - textWidth) / 2 - boundsX, baseline);
+    tft.print(text);
 }
 
 // Neopixels functions
@@ -312,7 +307,7 @@ void initPixels(void)
 
 void clearScreen(void)
 {
-    tft.fillScreen(TFT_BLACK);
+    tft.fillScreen(RGB565_BLACK);
 }
 
 void showSubscriberCount(void)
@@ -330,7 +325,7 @@ void showSubscriberCount(void)
         displayCount = String(currentSubscriberCount); // Use the plain number for smaller counts
     }
 
-    drawCenteredScreenText(displayCount, aurebeshCounter, counterColor);
+    drawCenteredText(displayCount, tft.height() / 2 + subscriberBaselineOffset, aurebeshCounter, counterColor);
 }
 
 void showRainbowPixels(void)
@@ -437,7 +432,8 @@ void playDarthVadedBreathing(void)
 {
     uint32_t pause;
     clearScreen();
-    tft.drawBitmap((tft.width() - 344) / 2, 0, darth_vader_helmet, 344, 320, TFT_RED);
+    const uint8_t *helmet = darth_vader_helmet;
+    tft.drawBitmap((tft.width() - 344) / 2, 0, helmet, 344, 320, RGB565_RED, RGB565_BLACK);
 
     mp3.playTrackNumber(darthVaderBreathingSound, currentVolume, false);
     delay(500);
@@ -554,7 +550,7 @@ bool getYoutubeStatistics(int &subscriberCount)
             Serial.println(F("deserializeJson() failed: "));
             Serial.println(error.c_str());
             http.end();
-            drawHTTPIndicator(TFT_RED);
+            drawHTTPIndicator(RGB565_RED);
             return false;
         }
 
@@ -568,14 +564,14 @@ bool getYoutubeStatistics(int &subscriberCount)
             subscriberCount = root["items"][0]["statistics"]["subscriberCount"].as<int>();
             currentViewCount = root["items"][0]["statistics"]["viewCount"].as<int>();
             http.end();
-            drawHTTPIndicator(TFT_GREEN);
+            drawHTTPIndicator(RGB565_LIME);
             return true;
         }
         else
         {
             Serial.println("JSON response did not contain expected keys.");
             http.end();
-            drawHTTPIndicator(TFT_RED);
+            drawHTTPIndicator(RGB565_RED);
             return false;
         }
     }
@@ -584,7 +580,7 @@ bool getYoutubeStatistics(int &subscriberCount)
         Serial.print("Error on sending request: ");
         Serial.println(httpResponseCode);
         http.end();
-        drawHTTPIndicator(TFT_RED);
+        drawHTTPIndicator(RGB565_RED);
         return false;
     }
 }

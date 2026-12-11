@@ -1,12 +1,12 @@
 profiles:
   esp32-dev:
-    fqbn: esp32:esp32:esp32
+    fqbn: esp32:esp32:esp32:UploadSpeed=921600,CPUFreq=240,FlashFreq=80,FlashMode=qio,FlashSize=4M,PartitionScheme=default,DebugLevel=none,PSRAM=disabled,LoopCore=1,EventsCore=1,EraseFlash=none,JTAGAdapter=default,ZigbeeMode=default
     platforms:
-      - platform: esp32:esp32 (3.0.7)
+      - platform: esp32:esp32 (3.3.12)
         platform_index_url: https://espressif.github.io/arduino-esp32/package_esp32_index.json
     libraries:
       - Adafruit NeoPixel (1.12.3)
       - ArduinoJson (7.2.1)
       - DFRobotDFPlayerMini (1.0.6)
+      - GFX Library for Arduino (1.7.0)
       - SimpleRotary (1.1.3)
-      - TFT_eSPI (2.5.43)
