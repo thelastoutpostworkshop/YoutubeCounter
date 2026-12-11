@@ -1,10 +1,10 @@
-#include <Adafruit_NeoPixel.h>  // Install with the library manager in the Arduino IDE - Tested with version 1.12.3
-#include <HTTPClient.h>         // Included with Espressif ESP32 Core - Tested with version 3.0.7
-#include <ArduinoJson.h>        // Install with the library manager in the Arduino IDE - Tested with version 7.2.1
-#include <Preferences.h>        // Included with Espressif ESP32 Core - Tested with version 3.0.7
-#include <SimpleRotary.h>       // Install with the library manager in the Arduino IDE - Tested with version 1.1.3
+#include <Adafruit_NeoPixel.h>  // Install with the library manager in the Arduino IDE - Build profile version 1.15.6
+#include <HTTPClient.h>         // Included with Espressif ESP32 Core - Build profile version 3.3.12
+#include <ArduinoJson.h>        // Install with the library manager in the Arduino IDE - Build profile version 7.4.3
+#include <Preferences.h>        // Included with Espressif ESP32 Core - Build profile version 3.3.12
+#include <SimpleRotary.h>       // Install with the library manager in the Arduino IDE - Build profile version 1.1.3
 #include "counterWeb.h"
-#include <Arduino_GFX_Library.h> // GFX Library for Arduino
+#include <Arduino_GFX_Library.h> // GFX Library for Arduino - Build profile version 1.7.0
 #include "mp3tf16p.h"
 #include "scheduler.h"
 #include "interface.h"
