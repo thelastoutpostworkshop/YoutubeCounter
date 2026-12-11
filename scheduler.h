@@ -1,3 +1,7 @@
+#pragma once
+
+#include <Arduino.h>
+
 // Class for the Task scheduler
 //
 class Task {
@@ -13,7 +17,7 @@ public:
 
   void runIfDue() {
     unsigned long now = millis();
-    if (now - lastRun >= interval) {
+    if (callback != nullptr && now - lastRun >= interval) {
       lastRun = now;
       callback();
     }
@@ -32,7 +36,7 @@ public:
   }
 
   void addTask(Task::taskCallback cb, unsigned long intervalMillis) {
-    if (taskCount < MAX_TASKS) {
+    if (cb != nullptr && taskCount < MAX_TASKS) {
       tasks[taskCount++] = Task(cb, intervalMillis);
     }
   }

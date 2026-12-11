@@ -1,3 +1,7 @@
+#pragma once
+
+#include <Arduino.h>
+
 // Class to manage the interface activated with the Rotary Encoder
 //
 enum Interface_Mode
@@ -14,7 +18,7 @@ class InterfaceMode
     unsigned long lastChangeMillis;
 
 public:
-    InterfaceMode() : mode(NORMAL), lastChangeMillis(millis()) {}
+    InterfaceMode() : mode(NORMAL), lastChangeMillis(0) {}
 
     void nextMode()
     {

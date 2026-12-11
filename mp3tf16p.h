@@ -14,12 +14,12 @@ public:
         Serial2.begin(9600, SERIAL_8N1, rxPin, txPin);
         waitStartedAt = millis();
         minimumWaitMs = mediaStartupMs;
-        Serial.println(F("DFPlayer UART configured."));
+        Serial.println(Serial2 ? F("DFPlayer UART configured.") : F("DFPlayer UART configuration failed."));
     }
 
     void playTrackNumber(int trackNumber, int volume)
     {
-        if (trackNumber < 0 || trackNumber > UINT16_MAX)
+        if (!Serial2 || trackNumber < 0 || trackNumber > UINT16_MAX)
         {
             return;
         }
@@ -64,6 +64,7 @@ private:
         frame[7] = static_cast<uint8_t>(checksum >> 8);
         frame[8] = static_cast<uint8_t>(checksum);
         Serial2.write(frame, sizeof(frame));
+        Serial2.flush(true); // Measure the gap from the end of the transmitted frame.
 
         waitStartedAt = millis();
         minimumWaitMs = commandGapMs;

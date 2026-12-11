@@ -4,6 +4,9 @@
 #include <WebServer.h>
 #include <ESPmDNS.h>
 #include <Update.h>
+#include <freertos/queue.h>
+#include <mutex>
+#include <esp_random.h>
 #include "secrets.h"
 
 WebServer server(80);
@@ -13,22 +16,6 @@ const char *hostName = "youtube";
 
 // CSS for the web application
 const char *css = "<style>\
-                          .loading {\
-                            background-color: #f3f3f3;\
-                            cursor: not-allowed;\
-                          }\
-                          .spinner {\
-                            display: inline-block;\
-                            width: 40px;\
-                            height: 40px;\
-                            border: 5px solid rgba(0,0,0,.2);\
-                            border-top-color: #008000;\
-                            border-radius: 100%;\
-                            animation: spin 1s linear infinite;\
-                          }\
-                          @keyframes spin {\
-                            to { transform: rotate(360deg); }\
-                          }\
                           .column {\
                             width: 50%;\
                             padding: 10px;\
@@ -88,81 +75,21 @@ const char *css = "<style>\
                           }\
                           </style>";
 
-const char *htmlPageUpdate =
-    "<script src='https://ajax.googleapis.com/ajax/libs/jquery/3.2.1/jquery.min.js'></script>"
-    "<style>"
-    "body {"
-    "    font-size: 40px;" /* Change the size as needed */
-    "}"
-    "input[type=submit], input[type=file] {"
-    "    font-size: 40px;"    /* Change the size as needed */
-    "    padding: 10px 20px;" /* Change the padding as needed */
-    "}"
-    "progress {"
-    "    width: 100%;"
-    "    height: 100px;" /* Increase the height as needed */
-    "}"
-    "</style>"
-    "<form method='POST' action='#' enctype='multipart/form-data' id='upload_form'>"
-    "<input type='file' name='update'>"
-    "<input type='submit' value='Update'>"
-    "</form>"
-    "<progress id='prg' value='0' max='100'></progress>"
-    "<script>"
-    "$('form').submit(function(e){"
-    "    e.preventDefault();"
-    "    var form = $('#upload_form')[0];"
-    "    var data = new FormData(form);"
-    "    $.ajax({"
-    "        url: '/upload',"
-    "        type: 'POST',"
-    "        data: data,"
-    "        contentType: false,"
-    "        processData:false,"
-    "        xhr: function() {"
-    "            var xhr = new window.XMLHttpRequest();"
-    "            xhr.upload.addEventListener('progress', function(evt) {"
-    "                if (evt.lengthComputable) {"
-    "                    var per = evt.loaded / evt.total;"
-    "                    $('#prg').val(Math.round(per*100));"
-    "                }"
-    "            }, false);"
-    "            return xhr;"
-    "        },"
-    "        success:function(d, s) {"
-    "            console.log('success!')"
-    "        },"
-    "        error: function (a, b, c) {"
-    "        }"
-    "    });"
-    "});"
-    "</script>";
+const char *uploadEndpoint = "/upload";
+const char *uploadCodeHeader = "X-Upload-Code";
+const char *saveYoutubeSettingsEndpoint = "/save_youtube_settings";
 
-// Structure to store commands available on the web application
-struct Command
-{
-    const char *name;
-    const char *endpoint;
-    void (*handler)();
-};
+using WebCommand = void (*)();
+constexpr size_t webCommandCapacity = 4;
+StaticQueue_t webCommandQueueState;
+uint8_t webCommandItems[webCommandCapacity * sizeof(WebCommand)];
+QueueHandle_t webCommandQueue = nullptr;
 
-// List of Commands available on the web application
-void handleHello(void);
-void handleUpdate(void);
-void handleShowRainbow(void);
-void handleShowFastRandom(void);
-void handleDarthVaderBreathing(void);
-void handleDemoPlusOneSubscriber(void);
-void handleDemoMinusOneSubscriber(void);
-void handleDemoPlusTwoSubscriber(void);
-void handleConfigureYoutubeSettings(void);
-
-// List of external functions and variables needed by the web application
 void showRainbowPixels();
-void playDarthVadedBreathing(void);
-void applyNewSubscriberCount(int);
-void showFastRandomPixels(void);
-extern int currentSubscriberCount;
+void playDarthVadedBreathing();
+void showFastRandomPixels();
+void playSubscriberDemo(int delta);
+
 struct YoutubeSettings
 {
     String channelId;
@@ -173,99 +100,64 @@ struct YoutubeSettings
 YoutubeSettings loadYoutubeSettings();
 bool saveYoutubeSettings(const YoutubeSettings &settings);
 bool isYoutubeChannelId(const String &channelId);
+bool isYoutubeApiKey(const String &apiKey);
 
-// Fetch commands name, route and handling function to be called
-Command fetchCommands[] = {
-    {"Home", "/", handleHello},
-    {"Rainbow", "/show_rainbow", handleShowRainbow},
-    {"Fast Random", "/show_fastrandom", handleShowFastRandom},
-    {"Darth Vader Breathing", "/darth_vader", handleDarthVaderBreathing},
-    {"Demo Add 1 Subscriber", "/demo_plus_one_subscriber", handleDemoPlusOneSubscriber},
-    {"Demo Remove 1 Subscriber", "/demo_minus_one_subscriber", handleDemoMinusOneSubscriber},
-    {"Demo Add 2 Subscriber", "/demo_plus_two_subscriber", handleDemoPlusTwoSubscriber},
+struct Command
+{
+    const char *name;
+    const char *endpoint;
+    WebCommand handler;
 };
 
-// Post commands name, route and handling function to be called
-Command postCommands[] = {
-    {"Upload code", "/update", handleUpdate},
-    {"Youtube settings", "/youtube_settings", handleConfigureYoutubeSettings},
+const Command webCommands[] = {
+    {"Rainbow", "/show_rainbow", showRainbowPixels},
+    {"Fast Random", "/show_fastrandom", showFastRandomPixels},
+    {"Darth Vader Breathing", "/darth_vader", playDarthVadedBreathing},
+    {"Demo Add 1 Subscriber", "/demo_plus_one_subscriber", [] { playSubscriberDemo(1); }},
+    {"Demo Remove 1 Subscriber", "/demo_minus_one_subscriber", [] { playSubscriberDemo(-1); }},
+    {"Demo Add 2 Subscribers", "/demo_plus_two_subscriber", [] { playSubscriberDemo(2); }},
 };
 
-// Functions to handle post data by the forms on the web application
-const char *uploadEndpoint = "/upload";
-const char *saveYoutubeSettingsEndpoint = "/save_youtube_settings";
-
-// Build a list of commands available to display on the web application
-String commandsList(void)
+bool allowWebMutation()
 {
-    String commandList = css;
-
-    commandList += "<div class='separator'></div>\
-                          <div class='column left'>\
-                          <h1>Commands</h1>";
-    for (Command &cmd : fetchCommands)
+    if (server.header("Sec-Fetch-Site") == "cross-site")
     {
-        if (cmd.endpoint == "/update")
-        {
-            commandList += "<button style='font-size: 40px; padding: 15px; width: 90%; box-sizing: border-box; margin: 20px 5%; border-radius: 25px;' onclick=\"location.href='";
-            commandList += cmd.endpoint;
-            commandList += "'\">";
-        }
-        else
-        {
-            commandList += "<button id='";
-            commandList += cmd.endpoint;
-            commandList += "' style='font-size: 40px; padding: 15px; width: 90%; box-sizing: border-box; margin: 20px 5%; border-radius: 25px;' onclick='this.classList.add(\"loading\"); this.innerHTML=\"<div class=spinner></div>\"; fetch(\"";
-            commandList += cmd.endpoint;
-            commandList += "\").then(() => { this.classList.remove(\"loading\"); this.textContent=\"";
-            commandList += cmd.name;
-            commandList += "\"; })'>";
-        }
-
-        commandList += cmd.name;
-        commandList += "</button><br/>";
+        return false;
     }
-    commandList += "</div>\
-                    <div class='column right'>\
-                    <h1>Settings Configuration</h1>";
-    for (Command &cmd : postCommands)
+    const String origin = server.header("Origin");
+    if (origin.isEmpty())
     {
-
-        commandList += "<button style='font-size: 40px; padding: 15px; width: 90%; box-sizing: border-box; margin: 20px 5%; border-radius: 25px;' onclick=\"location.href='";
-        commandList += cmd.endpoint;
-        commandList += "'\">";
-
-        commandList += cmd.name;
-        commandList += "</button><br/>";
+        return true;
     }
-    commandList += "</div>";
-
-    return commandList;
+    const String host = server.hostHeader();
+    return !host.isEmpty() && origin.equalsIgnoreCase(String("http://") + host);
 }
 
-void sendPlainText(const char *fmt, ...)
+void queueWebCommand(WebCommand command)
 {
-    char buf[256]; // Buffer to hold the formatted string. Adjust the size as needed.
-    va_list args;
-    va_start(args, fmt);
-    vsnprintf(buf, sizeof(buf), fmt, args);
-    va_end(args);
-
-    server.send(200, "text/plain", buf);
+    if (!allowWebMutation())
+    {
+        server.send(403, "text/plain", "Open the counter's local web page to send commands.");
+        return;
+    }
+    if (webCommandQueue == nullptr || xQueueSend(webCommandQueue, &command, 0) != pdTRUE)
+    {
+        server.send(503, "text/plain", "The counter is busy. Try again shortly.");
+        return;
+    }
+    server.send(202, "text/plain", "Command queued.");
 }
 
-void handleHello(void)
+void runPendingWebCommand()
 {
-    String body = "<div style='border: 2px solid #008800; background-color: #e6f7e6; padding: 10px; border-radius: 10px; margin: 10px; font-size: 24px;'>\
-                   URL: " +
-                  String(hostName) + ".local<br/>" +
-                  "IP address: " + WiFi.localIP().toString() + "<br/>" +
-                  "Connected to: " + String(ssid) +
-                  "</div>" + commandsList();
-    server.send(200, "text/html", body);
+    WebCommand command;
+    if (webCommandQueue != nullptr && xQueueReceive(webCommandQueue, &command, 0) == pdTRUE)
+    {
+        command();
+    }
 }
 
-String escapeHtmlAttribute(String value)
+String escapeHtml(String value)
 {
     value.replace("&", "&amp;");
     value.replace("<", "&lt;");
@@ -273,6 +165,47 @@ String escapeHtmlAttribute(String value)
     value.replace("'", "&#39;");
     value.replace("\"", "&quot;");
     return value;
+}
+
+void handleHello()
+{
+    String html = css;
+    html += "<div style='border: 2px solid #008800; background-color: #e6f7e6; padding: 10px; border-radius: 10px; margin: 10px; font-size: 24px;'>URL ";
+    html += hostName;
+    html += ".local<br>IP address ";
+    html += WiFi.localIP().toString();
+    html += "<br>Connected to ";
+    html += escapeHtml(WiFi.SSID());
+    html += "</div><div class='separator'></div><div class='column left'>"
+            "<h1>Commands</h1><p id='command-status' role='status'></p>";
+    for (const Command &command : webCommands)
+    {
+        html += "<button type='button' data-command='";
+        html += command.endpoint;
+        html += "'>";
+        html += command.name;
+        html += "</button><br>";
+    }
+    html += "</div><div class='column right'><h1>Settings</h1>"
+            "<form action='/update'><button>Upload code</button></form>"
+            "<form action='/youtube_settings'><button>YouTube settings</button></form></div>"
+            "<script>"
+            "const statusText = document.getElementById('command-status');"
+            "document.querySelectorAll('[data-command]').forEach(button => {"
+            "  button.addEventListener('click', async () => {"
+            "    button.disabled = true;"
+            "    try {"
+            "      const response = await fetch(button.dataset.command, {method: 'POST'});"
+            "      statusText.textContent = await response.text();"
+            "    } catch {"
+            "      statusText.textContent = 'Could not send the command.';"
+            "    } finally {"
+            "      button.disabled = false;"
+            "    }"
+            "  });"
+            "});"
+            "</script>";
+    server.send(200, "text/html", html);
 }
 
 void handleConfigureYoutubeSettings(void)
@@ -293,7 +226,7 @@ void handleConfigureYoutubeSettings(void)
     html += ">SCTools (no API key)</option></select><br>"
             "<label class='label' for='channel_id'>Channel ID</label><br>"
             "<input type='text' id='channel_id' name='channel_id' value='";
-    html += escapeHtmlAttribute(settings.channelId);
+    html += escapeHtml(settings.channelId);
     html += "' required><br><div id='api-key-setting'";
     html += settings.useSCTools ? " hidden" : "";
     html += "><label class='label' for='api_key'>API key</label><br>"
@@ -312,178 +245,282 @@ void handleConfigureYoutubeSettings(void)
     server.send(200, "text/html", html);
 }
 
-void handleDemoPlusOneSubscriber(void)
+constexpr uint32_t firmwareUploadCodeLifetime = 60000;
+std::mutex firmwareUploadCodeMutex;
+uint32_t firmwareUploadCode = 0;
+uint32_t firmwareUploadCodeCreated = 0;
+
+uint32_t createFirmwareUploadCode()
 {
-    applyNewSubscriberCount(currentSubscriberCount + 1);
-    server.send(200);
-}
-void handleDemoMinusOneSubscriber(void)
-{
-    applyNewSubscriberCount(currentSubscriberCount - 1);
-    server.send(200);
-}
-void handleDemoPlusTwoSubscriber(void)
-{
-    applyNewSubscriberCount(currentSubscriberCount + 2);
-    server.send(200);
-}
-void handleShowRainbow(void)
-{
-    showRainbowPixels();
-    server.send(200);
-}
-void handleShowFastRandom(void)
-{
-    showFastRandomPixels();
-    server.send(200);
-}
-void handleDarthVaderBreathing(void)
-{
-    playDarthVadedBreathing();
-    server.send(200);
+    std::lock_guard<std::mutex> lock(firmwareUploadCodeMutex);
+    firmwareUploadCode = 10000000 + esp_random() % 90000000;
+    firmwareUploadCodeCreated = millis();
+    return firmwareUploadCode;
 }
 
-void handleUpdate(void)
+bool consumeFirmwareUploadCode(const String &code)
+{
+    std::lock_guard<std::mutex> lock(firmwareUploadCodeMutex);
+    if (firmwareUploadCode == 0 || millis() - firmwareUploadCodeCreated >= firmwareUploadCodeLifetime ||
+        code != String(firmwareUploadCode))
+    {
+        return false;
+    }
+    firmwareUploadCode = 0;
+    return true;
+}
+
+void handleUpdate()
+{
+    String html = css;
+    html += "<p>Hold the counter button for 1.5 seconds to display a one-time upload code.</p>"
+            "<form id='upload-form' method='post' enctype='multipart/form-data' action='";
+    html += uploadEndpoint;
+    html += "'><label for='firmware'>Firmware file</label><br>"
+            "<input id='firmware' type='file' name='update' accept='.bin' required><br>"
+            "<label for='upload-code'>Code from the counter</label><br>"
+            "<input id='upload-code' type='password' inputmode='numeric' autocomplete='off' "
+            "pattern='[0-9]{8}' maxlength='8' required><br>"
+            "<input id='upload-submit' type='submit' value='Update'></form>"
+            "<progress id='upload-progress' value='0' max='100'></progress>"
+            "<p id='upload-status' role='status'></p>"
+            "<script>"
+            "const form = document.getElementById('upload-form');"
+            "const submit = document.getElementById('upload-submit');"
+            "const code = document.getElementById('upload-code');"
+            "const progress = document.getElementById('upload-progress');"
+            "const statusText = document.getElementById('upload-status');"
+            "form.addEventListener('submit', event => {"
+            "  event.preventDefault();"
+            "  submit.disabled = true;"
+            "  progress.value = 0;"
+            "  statusText.textContent = 'Uploading firmware...';"
+            "  const xhr = new XMLHttpRequest();"
+            "  xhr.upload.addEventListener('progress', event => {"
+            "    if (event.lengthComputable) progress.value = 100 * event.loaded / event.total;"
+            "  });"
+            "  xhr.addEventListener('load', () => {"
+            "    statusText.textContent = xhr.responseText;"
+            "    if (xhr.status === 200) progress.value = 100;"
+            "    else submit.disabled = false;"
+            "  });"
+            "  const failed = () => {"
+            "    statusText.textContent = 'Upload interrupted. Generate a new code before retrying.';"
+            "    submit.disabled = false;"
+            "  };"
+            "  xhr.addEventListener('error', failed);"
+            "  xhr.addEventListener('abort', failed);"
+            "  xhr.open('POST', form.action);"
+            "  xhr.setRequestHeader('";
+    html += uploadCodeHeader;
+    html += "', code.value);"
+            "  xhr.send(new FormData(form));"
+            "  code.value = '';"
+            "});"
+            "</script>";
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(200, "text/html", html);
+}
+
+enum class FirmwareUploadState : uint8_t
+{
+    Idle,
+    Rejected,
+    Receiving,
+    Complete,
+    Failed
+};
+
+FirmwareUploadState firmwareUploadState = FirmwareUploadState::Idle;
+
+void resetFirmwareUpload()
+{
+    if (Update.isRunning())
+    {
+        Update.abort();
+    }
+    firmwareUploadState = FirmwareUploadState::Idle;
+}
+
+void writeFirmwareUpload()
+{
+    HTTPUpload &upload = server.upload();
+    switch (upload.status)
+    {
+    case UPLOAD_FILE_START:
+        if (firmwareUploadState != FirmwareUploadState::Idle || upload.name != "update")
+        {
+            resetFirmwareUpload();
+            firmwareUploadState = FirmwareUploadState::Failed;
+        }
+        else if (!allowWebMutation() || !consumeFirmwareUploadCode(server.header(uploadCodeHeader)))
+        {
+            firmwareUploadState = FirmwareUploadState::Rejected;
+        }
+        else if (Update.begin(UPDATE_SIZE_UNKNOWN))
+        {
+            firmwareUploadState = FirmwareUploadState::Receiving;
+        }
+        else
+        {
+            firmwareUploadState = FirmwareUploadState::Failed;
+            Update.printError(Serial);
+        }
+        break;
+
+    case UPLOAD_FILE_WRITE:
+        if (firmwareUploadState == FirmwareUploadState::Receiving &&
+            Update.write(upload.buf, upload.currentSize) != upload.currentSize)
+        {
+            Update.printError(Serial);
+            resetFirmwareUpload();
+            firmwareUploadState = FirmwareUploadState::Failed;
+        }
+        break;
+
+    case UPLOAD_FILE_END:
+        if (firmwareUploadState == FirmwareUploadState::Receiving && upload.totalSize > 0)
+        {
+            firmwareUploadState = FirmwareUploadState::Complete;
+        }
+        break;
+
+    case UPLOAD_FILE_ABORTED:
+        resetFirmwareUpload();
+        break;
+    }
+}
+
+void finishFirmwareUpload()
 {
     server.sendHeader("Connection", "close");
-    server.send(200, "text/html", htmlPageUpdate);
+    if (!allowWebMutation() || firmwareUploadState == FirmwareUploadState::Rejected)
+    {
+        resetFirmwareUpload();
+        server.send(403, "text/plain", "Generate a new upload code on the counter and try again.");
+        return;
+    }
+    if (firmwareUploadState != FirmwareUploadState::Complete)
+    {
+        resetFirmwareUpload();
+        server.send(400, "text/plain", "Firmware upload failed. Check the file and generate a new code.");
+        return;
+    }
+    if (!Update.end(true))
+    {
+        Update.printError(Serial);
+        resetFirmwareUpload();
+        server.send(500, "text/plain", "The firmware failed validation. The counter will keep running.");
+        return;
+    }
+    firmwareUploadState = FirmwareUploadState::Idle;
+    server.send(200, "text/plain", "Firmware installed. The counter is restarting.");
+    delay(100);
+    ESP.restart();
 }
 
-void handleNotFound()
+void handleSaveYoutubeSettings()
 {
-    String message = "Command Not Found\n\n";
-    message += "URI: ";
-    message += server.uri();
-    message += "\nMethod: ";
-    message += (server.method() == HTTP_GET) ? "GET" : "POST";
-    message += "\nArguments: ";
-    message += server.args();
-    message += "\n";
-    for (uint8_t i = 0; i < server.args(); i++)
+    if (!allowWebMutation())
     {
-        message += " " + server.argName(i) + ": " + server.arg(i) + "\n";
-    }
-    server.send(404, "text/plain", message);
-}
-
-// Setup of routes for handling requests coming from the web application
-void setupCommands(void)
-{
-    // Register the command handlers with the web server
-    for (Command &cmd : fetchCommands)
-    {
-        server.on(cmd.endpoint, HTTP_GET, cmd.handler);
-    }
-    for (Command &cmd : postCommands)
-    {
-        server.on(cmd.endpoint, HTTP_GET, cmd.handler);
+        server.send(403, "text/plain", "Open the counter's local web page to change settings.");
+        return;
     }
 
-    server.onNotFound(handleNotFound);
+    const String provider = server.hasArg("provider") ? server.arg("provider") : String("youtube");
+    if (provider != "youtube" && provider != "sctools")
+    {
+        server.send(400, "text/plain", "Choose a valid statistics source.");
+        return;
+    }
 
-    /*handling uploading firmware file */
-    server.on(
-        uploadEndpoint, HTTP_POST, []()
+    YoutubeSettings settings = loadYoutubeSettings();
+    settings.channelId = server.arg("channel_id");
+    settings.channelId.trim();
+    if (!isYoutubeChannelId(settings.channelId))
+    {
+        server.send(400, "text/plain", "Enter a valid YouTube channel ID starting with UC.");
+        return;
+    }
+
+    settings.useSCTools = provider == "sctools";
+    if (!settings.useSCTools)
+    {
+        String apiKey = server.arg("api_key");
+        apiKey.trim();
+        if (!apiKey.isEmpty())
         {
-    server.sendHeader("Connection", "close");
-    server.send(200, "text/plain", (Update.hasError()) ? "FAIL" : "OK");
-    ESP.restart(); },
-        []()
-        {
-            HTTPUpload &upload = server.upload();
-            if (upload.status == UPLOAD_FILE_START)
+            if (!isYoutubeApiKey(apiKey))
             {
-                Serial.printf("Update: %s\n", upload.filename.c_str());
-                if (!Update.begin(UPDATE_SIZE_UNKNOWN))
-                { // start with max available size
-                    Update.printError(Serial);
-                }
+                server.send(400, "text/plain", "Enter a valid YouTube API key.");
+                return;
             }
-            else if (upload.status == UPLOAD_FILE_WRITE)
-            {
-                /* flashing firmware to ESP*/
-                if (Update.write(upload.buf, upload.currentSize) != upload.currentSize)
-                {
-                    Update.printError(Serial);
-                }
-            }
-            else if (upload.status == UPLOAD_FILE_END)
-            {
-                if (Update.end(true))
-                { // true to set the size to the current progress
-                    Serial.printf("Update Success: %u\nRebooting...\n", upload.totalSize);
-                }
-                else
-                {
-                    Update.printError(Serial);
-                }
-            }
-        });
+            settings.apiKey = apiKey;
+        }
+    }
 
-    server.on(saveYoutubeSettingsEndpoint, HTTP_POST, []()
-              {
-                  const String provider = server.hasArg("provider") ? server.arg("provider") : String("youtube");
-                  if (provider != "youtube" && provider != "sctools")
-                  {
-                      server.send(400, "text/plain", "Choose a valid statistics source.");
-                      return;
-                  }
+    if (!saveYoutubeSettings(settings))
+    {
+        server.send(500, "text/plain", "Could not save the YouTube settings.");
+        return;
+    }
 
-                  YoutubeSettings settings = loadYoutubeSettings();
-                  settings.channelId = server.arg("channel_id");
-                  settings.channelId.trim();
-                  if (!isYoutubeChannelId(settings.channelId))
-                  {
-                      server.send(400, "text/plain", "Enter a valid YouTube channel ID starting with UC.");
-                      return;
-                  }
-
-                  settings.useSCTools = provider == "sctools";
-                  if (!settings.useSCTools)
-                  {
-                      String apiKey = server.arg("api_key");
-                      apiKey.trim();
-                      if (!apiKey.isEmpty())
-                      {
-                          settings.apiKey = apiKey;
-                      }
-                  }
-
-                  if (!saveYoutubeSettings(settings))
-                  {
-                      server.send(500, "text/plain", "Could not save the YouTube settings.");
-                      return;
-                  }
-
-                  server.send(200, "text/plain", "Settings saved. The next scheduled refresh is within five minutes.");
-              });
+    server.send(200, "text/plain", "Settings saved. The counter will refresh shortly.");
 }
 
 void initWebServer()
 {
+    webCommandQueue = xQueueCreateStatic(webCommandCapacity, sizeof(WebCommand), webCommandItems, &webCommandQueueState);
+    const char *headers[] = {"Origin", "Sec-Fetch-Site", uploadCodeHeader};
+    server.collectHeaders(headers, sizeof(headers) / sizeof(headers[0]));
+    server.on("/", HTTP_GET, handleHello);
+    server.on("/update", HTTP_GET, handleUpdate);
+    server.on("/youtube_settings", HTTP_GET, handleConfigureYoutubeSettings);
+    for (const Command &command : webCommands)
+    {
+        server.on(command.endpoint, HTTP_POST, [handler = command.handler] { queueWebCommand(handler); });
+    }
+    server.on(uploadEndpoint, HTTP_POST, finishFirmwareUpload, writeFirmwareUpload);
+    server.on(saveYoutubeSettingsEndpoint, HTTP_POST, handleSaveYoutubeSettings);
+    server.onNotFound([] { server.send(404, "text/plain", "Command not found."); });
+
     WiFi.mode(WIFI_STA);
+    WiFi.setAutoReconnect(true);
     WiFi.begin(ssid, password);
-    Serial.println("");
-    // Wait for connection
-    while (WiFi.status() != WL_CONNECTED)
+}
+
+void serviceWebServer()
+{
+    static bool serverRunning = false;
+    static bool mdnsRunning = false;
+    if (WiFi.status() != WL_CONNECTED)
     {
-        delay(500);
-        Serial.print(".");
+        if (serverRunning)
+        {
+            server.stop();
+            if (mdnsRunning)
+            {
+                MDNS.end();
+                mdnsRunning = false;
+            }
+            serverRunning = false;
+        }
+        return;
     }
 
-    Serial.println("");
-    Serial.print("Connected to ");
-    Serial.println(ssid);
-    Serial.print("IP address: ");
-    Serial.println(WiFi.localIP());
-
-    if (MDNS.begin(hostName))
+    if (!serverRunning)
     {
-        Serial.println("MDNS responder started");
+        mdnsRunning = MDNS.begin(hostName);
+        server.begin();
+        serverRunning = true;
+        Serial.print("HTTP server started at ");
+        Serial.println(WiFi.localIP());
     }
 
-    setupCommands();
-
-    server.begin();
-    Serial.println("HTTP server started");
+    server.handleClient();
+    if (firmwareUploadState != FirmwareUploadState::Idle)
+    {
+        // A multipart request can disconnect before its completion handler is called.
+        resetFirmwareUpload();
+    }
 }

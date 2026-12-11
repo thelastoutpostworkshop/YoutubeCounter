@@ -4,6 +4,7 @@
 #include <NetworkClientSecure.h>
 #include <Preferences.h>        // Included with Espressif ESP32 Core - Build profile version 3.3.12
 #include <SimpleRotary.h>       // Install with the library manager in the Arduino IDE - Build profile version 1.1.3
+#include <atomic>
 #include <cerrno>
 #include <climits>
 #include <cstdlib>
@@ -15,7 +16,6 @@
 #include "sctools_certs.h"
 #include "interface.h"
 #include "darth_vader_helmet.h"
-#include "font/Aurebesh_Bold80pt7b.h"
 #include "font/Aurebesh_Bold30pt7b.h"
 #include "font/hansolov355pt7b.h"
 
@@ -45,6 +45,7 @@ Arduino_ILI9488_18bit tft(&displayBus, tftReset, tftRotation);
 #define TXPIN 17
 MP3Player mp3(RXPIN, TXPIN);
 int currentVolume = 15;
+int savedVolume = 15;
 int soundGainingSubscriber[] = {2, 4, 6, 11}; //Choosen randomly for more fun!
 int darthVaderBreathingSound = 12;
 int soundGainingSubscriberCount = 4;
@@ -82,6 +83,36 @@ enum Subscriber_Status
     GAINING,
 };
 Subscriber_Status currentSubscriberStatus = NOCHANGE;
+
+struct YoutubeStatistics
+{
+    char channelId[25];
+    int subscriberCount;
+    int64_t viewCount;
+    uint32_t settingsRevision;
+    bool useSCTools;
+    bool available;
+};
+
+QueueHandle_t youtubeStatisticsQueue = nullptr;
+std::atomic<uint32_t> youtubeSettingsRevision{0};
+uint16_t httpIndicatorColor = RGB565_RED;
+
+enum class PixelEffect { None, Rainbow, Loss, FastRandom, Breathing };
+PixelEffect pixelEffect = PixelEffect::None;
+uint32_t pixelEffectStartedAt = 0;
+uint32_t pixelFramePeriod = 0;
+uint32_t pixelEffectDuration = 0;
+uint32_t lastPixelFrame = UINT32_MAX;
+constexpr uint32_t breathingIntroMs = 500;
+constexpr uint32_t inhaleMs = 1096;
+constexpr uint32_t exhaleMs = 1550;
+
+void startPixelEffect(PixelEffect effect, uint32_t framePeriod, uint32_t duration);
+void fetchYoutubeStatistics(YoutubeStatistics &result);
+
+bool firmwareCodeVisible = false;
+uint32_t firmwareCodeShownAt = 0;
 
 // Interface activated by the Rotary Encoder
 InterfaceMode interface;
@@ -130,18 +161,19 @@ bool saveYoutubeSettings(const YoutubeSettings &settings)
 
     // Keep the provider and its credentials together in one NVS entry.
     std::lock_guard<std::mutex> lock(youtubeSettingsMutex);
-    return prefs.putString(youtubeSettingsPreference, storedSettings) == storedSettings.length();
-}
-
-bool isYoutubeChannelId(const String &channelId)
-{
-    if (channelId.length() != 24 || !channelId.startsWith("UC"))
+    if (prefs.putString(youtubeSettingsPreference, storedSettings) != storedSettings.length())
     {
         return false;
     }
-    for (size_t i = 2; i < channelId.length(); ++i)
+    ++youtubeSettingsRevision;
+    return true;
+}
+
+bool isUrlSafeToken(const String &token)
+{
+    for (size_t i = 0; i < token.length(); ++i)
     {
-        char c = channelId[i];
+        const char c = token[i];
         if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
               (c >= '0' && c <= '9') || c == '-' || c == '_'))
         {
@@ -149,6 +181,16 @@ bool isYoutubeChannelId(const String &channelId)
         }
     }
     return true;
+}
+
+bool isYoutubeChannelId(const String &channelId)
+{
+    return channelId.length() == 24 && channelId.startsWith("UC") && isUrlSafeToken(channelId);
+}
+
+bool isYoutubeApiKey(const String &apiKey)
+{
+    return !apiKey.isEmpty() && apiKey.length() <= 128 && isUrlSafeToken(apiKey);
 }
 
 void setup()
@@ -160,49 +202,69 @@ void setup()
     mp3.initialize();
 
     prefs.begin("youtube");
-    currentVolume = prefs.getInt(volumePreference, 15);
+    const int storedVolume = prefs.getInt(volumePreference, 15);
+    savedVolume = currentVolume = constrain(storedVolume, 0, 30);
 
-    drawCenteredText("Connect", labelBaseline, aurebeshText, labelColor);
-    drawCenteredText("Wifi", valueBaseline, aurebeshText, labelColor);
     initWebServer();
-    fetchYoutubeStatistics();
+    if (xTaskCreate(handleBrowserCalls, "Web server", 10000, nullptr, 1, nullptr) != pdPASS)
+    {
+        Serial.println("Could not start the web server task.");
+    }
+
+    youtubeStatisticsQueue = xQueueCreate(1, sizeof(YoutubeStatistics));
+    if (youtubeStatisticsQueue == nullptr ||
+        xTaskCreate(pollYoutubeStatistics, "YouTube stats", 10240, nullptr, 1, nullptr) != pdPASS)
+    {
+        Serial.println("Could not start the statistics task.");
+    }
+
     playDarthVadedBreathing();
 
     // Scheduled tasks in milliseconds
     scheduler.addTask(showRandomRoundPixels, 10000L);
-    scheduler.addTask(fetchYoutubeStatistics, 300000L);
     scheduler.addTask(playDarthVadedBreathing, 3600000L);
     scheduler.addTask(showFastRandomPixels, 950000L);
-
-    // Browser request will be handle by a separate task
-    xTaskCreatePinnedToCore(
-        handleBrowserCalls,   /* Function to implement the task */
-        "handleBrowserCalls", /* Name of the task */
-        10000,        /* Stack size in words */
-        NULL,         /* Task input parameter */
-        1,            /* Priority of the task */
-        NULL,         /* Task handle. */
-        1);           /* Core where the task should run */
 }
 
 void loop()
 {
+    updatePixelEffect();
+    applyPendingYoutubeStatistics();
     scheduler.runTasks();
     readInterfaceThroughRotaryEncoder();
-
-    if (rotary.push() == 1)
+    if (pixelEffect == PixelEffect::None)
     {
-        // User has acknowledge the change in subscriber count
-        currentSubscriberStatus = NOCHANGE;
+        runPendingWebCommand();
+    }
+
+    const uint8_t button = rotary.pushType(1500);
+    if (button != 0)
+    {
+        saveVolume();
         interface.setModeNormal();
+        currentSubscriberStatus = NOCHANGE;
         showCurrentSubscriberStatus();
-        showSubscriberCount();
+        firmwareCodeVisible = false;
+        if (button == 2)
+        {
+            showFirmwareUploadCode();
+        }
+        else
+        {
+            showCurrentScreen();
+        }
     }
-
-    if (interface.checkReset())
+    else if (interface.checkReset())
     {
-        showSubscriberCount();
+        saveVolume();
+        showCurrentScreen();
     }
+    if (firmwareCodeVisible && millis() - firmwareCodeShownAt >= firmwareUploadCodeLifetime)
+    {
+        firmwareCodeVisible = false;
+        showCurrentScreen();
+    }
+    delay(1);
 }
 
 // Generates a true random value between minVal (inclusive) and maxVal (exclusive) using ESP32's hardware RNG.
@@ -210,93 +272,60 @@ uint32_t espRandomInRange(uint32_t minVal, uint32_t maxVal) {
     return (esp_random() % (maxVal - minVal)) + minVal;
 }
 
-// This runs on core 0 for responsiveness
+// Network handlers enqueue hardware actions for the Arduino loop.
 void handleBrowserCalls(void * parameter)
 {
     for(;;)
     {
-        server.handleClient();
-        delay(1); // allow other tasks to run
+        serviceWebServer();
+        delay(1);
     }
 }
 
 // Interface functions
 //
 
-void incrementVolume()
+void saveVolume()
 {
-    currentVolume++;
-    if (currentVolume > 30)
+    if (currentVolume != savedVolume)
     {
-        currentVolume = 0;
+        if (prefs.putInt(volumePreference, currentVolume) == sizeof(int32_t))
+        {
+            savedVolume = currentVolume;
+        }
+        else
+        {
+            Serial.println("Could not save the volume.");
+        }
     }
-    prefs.putInt(volumePreference, currentVolume);
 }
 
-void decrementVolume()
-{
-    currentVolume--;
-    if (currentVolume < 0)
-    {
-        currentVolume = 30;
-    }
-    prefs.putInt(volumePreference, currentVolume);
-}
-
-// Show the interface when the Rotary encoder is used
 void readInterfaceThroughRotaryEncoder(void)
 {
-    int rotary_Value = rotary.rotate();
-    if (rotary_Value != 0)
+    const uint8_t rotation = rotary.rotate();
+    if (rotation != 1 && rotation != 2)
     {
-        switch (rotary_Value)
-        {
-        case 1:
-            interface.nextMode();
-            break;
-        case 2:
-            interface.prevMode();
-            break;
-        }
-        switch (interface.getMode())
-        {
-        case NORMAL:
-            showSubscriberCount();
-            break;
-        case VIEWCOUNT:
-            showViewCount();
-            break;
-        case VOLUME:
-            clearScreen();
-            drawTactical();
-            drawCenteredText("Volume", labelBaseline, aurebeshText, labelColor);
-            drawCenteredText(String(currentVolume), valueBaseline, aurebeshText, counterColor);
-            while (!interface.checkReset() && rotary.push() == 0)
-            {
-                rotary_Value = rotary.rotate();
-                switch (rotary_Value)
-                {
-                case 1:
-                    drawCenteredText(String(currentVolume), valueBaseline, aurebeshText, RGB565_BLACK);
-                    incrementVolume();
-                    drawCenteredText(String(currentVolume), valueBaseline, aurebeshText, counterColor);
-                    mp3.playTrackNumber(volumeChangeFeedback, currentVolume);
-                    interface.resetTime();
-                    break;
-                case 2:
-                    drawCenteredText(String(currentVolume), valueBaseline, aurebeshText, RGB565_BLACK);
-                    decrementVolume();
-                    drawCenteredText(String(currentVolume), valueBaseline, aurebeshText, counterColor);
-                    mp3.playTrackNumber(volumeChangeFeedback, currentVolume);
-                    interface.resetTime();
-                    break;
-                }
-            }
-            interface.setModeNormal();
-            showSubscriberCount();
-            break;
-        }
+        return;
     }
+
+    firmwareCodeVisible = false;
+    if (interface.getMode() == VOLUME)
+    {
+        currentVolume = (currentVolume + (rotation == 1 ? 1 : 30)) % 31;
+        interface.resetTime();
+        showCurrentScreen();
+        mp3.playTrackNumber(volumeChangeFeedback, currentVolume);
+        return;
+    }
+    if (rotation == 1)
+    {
+        interface.nextMode();
+    }
+    else
+    {
+        interface.prevMode();
+    }
+    showCurrentScreen();
 }
 
 // Display Functions
@@ -332,27 +361,35 @@ void showViewCount(void)
     clearScreen();
     drawTactical();
     drawCenteredText("ViewCount", labelBaseline, aurebeshText, labelColor);
-    drawCenteredText(String(currentViewCount), valueBaseline, aurebeshText, counterColor);
+    drawCenteredText(currentViewCount < 0 ? String("--") : String(currentViewCount),
+                     valueBaseline, aurebeshText, counterColor);
 }
 
-void drawHTTPIndicator(uint16_t color)
+void drawHTTPIndicator()
 {
-    int lineSpacing = tft.width() / 7; // Divide by 7 to get 6 spaces
+    const int lineSpacing = tft.width() / 7;
     for (int i = 1; i <= 6; i++)
     {
-        tft.fillRect((i - 1) * lineSpacing + 10, tft.height() - 10, espRandomInRange(15, 30), 10, color);
+        tft.fillRect((i - 1) * lineSpacing + 10, tft.height() - 10, 24, 10, httpIndicatorColor);
     }
 }
 
 void drawCenteredText(const String &text, int16_t baseline, const GFXfont *font, uint16_t color)
 {
-    Serial.println(text);
     tft.setFont(font);
+    tft.setTextSize(1);
     tft.setTextColor(color);
 
     int16_t boundsX, boundsY;
     uint16_t textWidth, textHeight;
     tft.getTextBounds(text.c_str(), 0, 0, &boundsX, &boundsY, &textWidth, &textHeight);
+    if (textWidth > tft.width())
+    {
+        tft.setFont();
+        tft.setTextSize(3);
+        tft.getTextBounds(text.c_str(), 0, 0, &boundsX, &boundsY, &textWidth, &textHeight);
+        baseline -= textHeight;
+    }
     tft.setCursor((tft.width() - textWidth) / 2 - boundsX, baseline);
     tft.print(text);
 }
@@ -378,247 +415,322 @@ void showSubscriberCount(void)
 
     String displayCount;
 
-    // Format subscriber count
-    if (currentSubscriberCount >= 10000) {
-        float formattedCount = currentSubscriberCount / 1000.0; // Convert to thousands
-        displayCount = String(formattedCount, 1) + "K"; // 1 decimal place + "K"
-    } else {
-        displayCount = String(currentSubscriberCount); // Use the plain number for smaller counts
+    if (currentSubscriberCount < 0)
+    {
+        displayCount = "--";
+    }
+    else if (currentSubscriberCount >= 1000000000)
+    {
+        displayCount = String(currentSubscriberCount / 1000000000.0, 1) + "B";
+    }
+    else if (currentSubscriberCount >= 1000000)
+    {
+        displayCount = String(currentSubscriberCount / 1000000.0, 1) + "M";
+    }
+    else if (currentSubscriberCount >= 10000)
+    {
+        displayCount = String(currentSubscriberCount / 1000.0, 1) + "K";
+    }
+    else
+    {
+        displayCount = String(currentSubscriberCount);
     }
 
     drawCenteredText(displayCount, tft.height() / 2 + subscriberBaselineOffset, aurebeshCounter, counterColor);
 }
 
-void showRainbowPixels(void)
+void showCurrentScreen()
 {
-    for (int i = 1; i < 50; i++)
+    if (firmwareCodeVisible)
     {
-        pixels.rainbow(0, i);
-        pixels.show();
-        delay(100);
+        return;
     }
-    pixels.clear();
-    pixels.show();
+    switch (interface.getMode())
+    {
+    case VOLUME:
+        clearScreen();
+        drawTactical();
+        drawCenteredText("Volume", labelBaseline, aurebeshText, labelColor);
+        drawCenteredText(String(currentVolume), valueBaseline, aurebeshText, counterColor);
+        break;
+    case VIEWCOUNT:
+        showViewCount();
+        break;
+    default:
+        showSubscriberCount();
+        break;
+    }
+    drawHTTPIndicator();
 }
 
-void showLoosingSubscriberPixels(void)
+void showFirmwareUploadCode()
 {
-    for (int i = 0; i < pixels.numPixels(); i++)
-    {
-        pixels.setPixelColor(i, pixels.Color(255, 165, 0));
-    }
-    pixels.show();
+    char code[9];
+    snprintf(code, sizeof(code), "%08lu", static_cast<unsigned long>(createFirmwareUploadCode()));
+    firmwareCodeShownAt = millis();
+    firmwareCodeVisible = true;
+    clearScreen();
+    drawCenteredText("Update Code", labelBaseline, aurebeshText, labelColor);
+    drawCenteredText(code, valueBaseline, aurebeshText, counterColor);
+}
 
-    unsigned long c = millis();
+void startPixelEffect(PixelEffect effect, uint32_t framePeriod, uint32_t duration)
+{
+    pixelEffect = effect;
+    pixelEffectStartedAt = millis();
+    pixelFramePeriod = framePeriod;
+    pixelEffectDuration = duration;
+    lastPixelFrame = UINT32_MAX;
+}
 
-    while (millis() - c < 4000)
-    {
-        delay(50);
-        pixels.setBrightness(espRandomInRange(0,255));
-        pixels.show();
-    }
-
-    pixels.clear();
-    pixels.show();
+void showRainbowPixels(void)
+{
+    startPixelEffect(PixelEffect::Rainbow, 100, 4900);
 }
 
 void showFastRandomPixels(void)
 {
-    unsigned long c = millis();
-    while (millis() - c < 10000)
+    if (pixelEffect == PixelEffect::None)
     {
-        showRandomRoundPixels();
-        delay(200);
+        startPixelEffect(PixelEffect::FastRandom, 200, 10000);
     }
+}
+
+void setSubscriberStatusPixels()
+{
+    pixels.setPixelColor(gainSubscriberPixel, currentSubscriberStatus == GAINING ? pixels.Color(0, 255, 0) : 0);
+    pixels.setPixelColor(looseSubscriberPixel, currentSubscriberStatus == LOOSING ? pixels.Color(255, 0, 0) : 0);
+}
+
+void renderRandomRoundPixels()
+{
+    pixels.clear();
+    for (int i = 0; i < 3; ++i)
+    {
+        pixels.setPixelColor(roundPixels[espRandomInRange(0, roundPixelsCount)], pixels.Color(0, 0, 32));
+    }
+    setSubscriberStatusPixels();
+    pixels.show();
 }
 
 void showRandomRoundPixels(void)
 {
-    // Determine the number of pixels to change (up to 3)
-    int numPixelsToChange = min(3, roundPixelsCount);
-
-    // Clear all pixels in roundPixels
-    for (int i = 0; i < roundPixelsCount; i++)
+    if (pixelEffect == PixelEffect::None)
     {
-        pixels.setPixelColor(roundPixels[i], pixels.Color(0, 0, 0));
-    }
-
-    // Show the cleared pixels
-    pixels.show();
-
-    // Change color of up to 3 random pixels
-    for (int i = 0; i < numPixelsToChange; i++)
-    {
-        // Get a random index within the roundPixels array
-        int index = espRandomInRange(0,roundPixelsCount);
-        // Set the color of the pixel at the random index
-        pixels.setPixelColor(roundPixels[index], pixels.Color(0, 0, 32));
-    }
-
-    // Show the newly colored pixels
-    pixels.show();
-    showCurrentSubscriberStatus();
-}
-
-void setColorAllRoundPixels(uint32_t color)
-{
-    for (int i = 0; i < roundPixelsCount; i++)
-    {
-        pixels.setPixelColor(roundPixels[i], color);
+        renderRandomRoundPixels();
     }
 }
 
 void showCurrentSubscriberStatus(void)
 {
-    pixels.setPixelColor(gainSubscriberPixel, pixels.Color(0, 0, 0));
-    pixels.setPixelColor(looseSubscriberPixel, pixels.Color(0, 0, 0));
-
-    switch (currentSubscriberStatus)
+    if (pixelEffect == PixelEffect::None)
     {
-    case GAINING:
-        pixels.setPixelColor(gainSubscriberPixel, pixels.Color(0, 255, 0));
-        break;
+        setSubscriberStatusPixels();
+        pixels.show();
+    }
+}
 
-    case LOOSING:
-        pixels.setPixelColor(looseSubscriberPixel, pixels.Color(255, 0, 0));
-        /* code */
+void updatePixelEffect()
+{
+    if (pixelEffect == PixelEffect::None)
+    {
+        return;
+    }
+    const uint32_t elapsed = millis() - pixelEffectStartedAt;
+    if (elapsed >= pixelEffectDuration)
+    {
+        const bool restoreScreen = pixelEffect == PixelEffect::Breathing;
+        pixelEffect = PixelEffect::None;
+        pixels.clear();
+        showCurrentSubscriberStatus();
+        if (restoreScreen)
+        {
+            showCurrentScreen();
+        }
+        return;
+    }
+
+    const uint32_t frame = elapsed / pixelFramePeriod;
+    if (frame == lastPixelFrame)
+    {
+        return;
+    }
+    lastPixelFrame = frame;
+    switch (pixelEffect)
+    {
+    case PixelEffect::Rainbow:
+        pixels.rainbow(0, frame + 1);
         break;
+    case PixelEffect::Loss:
+    {
+        const uint32_t level = frame == 0 ? 255 : espRandomInRange(0, 256);
+        pixels.fill(pixels.Color(level, 165 * level / 255, 0));
+        break;
+    }
+    case PixelEffect::FastRandom:
+        renderRandomRoundPixels();
+        return;
+    case PixelEffect::Breathing:
+    {
+        const uint32_t cycle = elapsed < breathingIntroMs ? 0 : (elapsed - breathingIntroMs) % (inhaleMs + exhaleMs);
+        const uint32_t level = cycle < inhaleMs ? cycle * 255 / inhaleMs : (inhaleMs + exhaleMs - cycle) * 255 / exhaleMs;
+        pixels.fill(pixels.Color(level, 0, 0));
+        break;
+    }
+    default:
+        return;
     }
     pixels.show();
 }
 
-// MP3 Functions
-//
 void playDarthVadedBreathing(void)
 {
-    uint32_t pause;
-    clearScreen();
-    const uint8_t *helmet = darth_vader_helmet;
-    tft.drawBitmap((tft.width() - 344) / 2, 0, helmet, 344, 320, RGB565_RED, RGB565_BLACK);
-
-    mp3.playTrackNumber(darthVaderBreathingSound, currentVolume);
-    delay(500);
-    for (int i = 0; i < 2; i++)
+    if (pixelEffect != PixelEffect::None)
     {
-        // Inspiration
-        pause = 1096 / 255;
-        for (int i = 0; i <= 255; i++)
-        {
-            pixels.setBrightness(i);
-            setColorAllRoundPixels(pixels.Color(255, 0, 0));
-            pixels.setPixelColor(looseSubscriberPixel, pixels.Color(255, 0, 0));
-            pixels.setPixelColor(gainSubscriberPixel, pixels.Color(255, 0, 0));
-            pixels.show();
-            delay(pause);
-        }
-        // Expiration
-        pause = 1550 / 255;
-        for (int i = 255; i >= 0; i--)
-        {
-            pixels.setBrightness(i);
-            setColorAllRoundPixels(pixels.Color(255, 0, 0));
-            pixels.setPixelColor(looseSubscriberPixel, pixels.Color(255, 0, 0));
-            pixels.setPixelColor(gainSubscriberPixel, pixels.Color(255, 0, 0));
-            pixels.show();
-            delay(pause);
-        }
+        return;
     }
-    pixels.setBrightness(255);
-    pixels.clear();
-    pixels.show();
-    clearScreen();
-    showSubscriberCount();
+    if (!firmwareCodeVisible)
+    {
+        clearScreen();
+        tft.drawBitmap((tft.width() - 344) / 2, 0, darth_vader_helmet, 344, 320, RGB565_RED, RGB565_BLACK);
+    }
+    mp3.playTrackNumber(darthVaderBreathingSound, currentVolume);
+    startPixelEffect(PixelEffect::Breathing, 8, breathingIntroMs + 2 * (inhaleMs + exhaleMs));
 }
 
-void fetchYoutubeStatistics()
+void pollYoutubeStatistics(void *parameter)
 {
-    static String lastChannelId;
-    static bool lastUsedSCTools = false;
+    constexpr uint32_t refreshInterval = 300000;
+    uint32_t lastPoll = 0;
+    uint32_t lastSettingsRevision = 0;
+    bool wasConnected = false;
+    for (;;)
+    {
+        const bool connected = WiFi.status() == WL_CONNECTED;
+        const uint32_t revision = youtubeSettingsRevision.load();
+        if (connected && (!wasConnected || revision != lastSettingsRevision || millis() - lastPoll >= refreshInterval))
+        {
+            YoutubeStatistics result{};
+            result.settingsRevision = revision;
+            fetchYoutubeStatistics(result);
+            xQueueOverwrite(youtubeStatisticsQueue, &result);
+            lastPoll = millis();
+            lastSettingsRevision = revision;
+        }
+        else if (!connected && wasConnected)
+        {
+            YoutubeStatistics unavailable{};
+            unavailable.settingsRevision = revision;
+            xQueueOverwrite(youtubeStatisticsQueue, &unavailable);
+        }
+        wasConnected = connected;
+        delay(250);
+    }
+}
 
+void fetchYoutubeStatistics(YoutubeStatistics &result)
+{
     const YoutubeSettings settings = loadYoutubeSettings();
     if (!isYoutubeChannelId(settings.channelId))
     {
         Serial.println("Configure a valid channel ID in YouTube settings.");
-        drawHTTPIndicator(RGB565_RED);
         return;
     }
 
-    int subscriberCount;
-    int64_t viewCount;
-    bool useSCTools = settings.useSCTools || settings.apiKey.isEmpty();
-    bool fetched = getYoutubeStatistics(settings, useSCTools, subscriberCount, viewCount);
-    if (!fetched && !useSCTools)
+    bool useSCTools = settings.useSCTools || !isYoutubeApiKey(settings.apiKey);
+    result.available = getYoutubeStatistics(settings, useSCTools, result.subscriberCount, result.viewCount);
+    if (!result.available && !useSCTools)
     {
         Serial.println("YouTube Data API request failed. Trying SCTools.");
         useSCTools = true;
-        fetched = getYoutubeStatistics(settings, useSCTools, subscriberCount, viewCount);
+        result.available = getYoutubeStatistics(settings, useSCTools, result.subscriberCount, result.viewCount);
     }
-    if (!fetched)
+    result.useSCTools = useSCTools;
+    settings.channelId.toCharArray(result.channelId, sizeof(result.channelId));
+}
+
+void applyPendingYoutubeStatistics()
+{
+    static String lastChannelId;
+    static bool lastUsedSCTools = false;
+
+    YoutubeStatistics result;
+    if (youtubeStatisticsQueue == nullptr || xQueueReceive(youtubeStatisticsQueue, &result, 0) != pdTRUE ||
+        result.settingsRevision != youtubeSettingsRevision.load())
     {
-        drawHTTPIndicator(RGB565_RED);
         return;
     }
 
-    const bool viewsChanged = viewCount != currentViewCount;
-    currentViewCount = viewCount;
-    if (lastChannelId != settings.channelId || lastUsedSCTools != useSCTools)
+    httpIndicatorColor = result.available ? RGB565_LIME : RGB565_RED;
+    if (result.available)
     {
-        // The first reading from a channel or provider establishes its notification baseline.
-        lastChannelId = settings.channelId;
-        lastUsedSCTools = useSCTools;
-        currentSubscriberCount = subscriberCount;
-        currentSubscriberStatus = NOCHANGE;
-        if (interface.getMode() == NORMAL)
+        const bool viewsChanged = result.viewCount != currentViewCount;
+        currentViewCount = result.viewCount;
+        if (lastChannelId != result.channelId || lastUsedSCTools != result.useSCTools)
         {
-            showSubscriberCount();
+            // Establish a silent baseline for a new channel or provider.
+            lastChannelId = result.channelId;
+            lastUsedSCTools = result.useSCTools;
+            currentSubscriberCount = result.subscriberCount;
+            currentSubscriberStatus = NOCHANGE;
+            showCurrentSubscriberStatus();
+            if (interface.getMode() == NORMAL && pixelEffect != PixelEffect::Breathing)
+            {
+                showCurrentScreen();
+            }
         }
+        else
+        {
+            applyNewSubscriberCount(result.subscriberCount);
+        }
+        if (viewsChanged && interface.getMode() == VIEWCOUNT)
+        {
+            showCurrentScreen();
+        }
+    }
+    if (!firmwareCodeVisible)
+    {
+        drawHTTPIndicator();
+    }
+}
+
+void playSubscriberEffect(bool gain, bool multiple)
+{
+    int sound = soundLoosingSubscriber;
+    if (gain)
+    {
+        sound = multiple
+            ? soundTwoPlusSubscriber
+            : soundGainingSubscriber[espRandomInRange(0, soundGainingSubscriberCount)];
+        showRainbowPixels();
     }
     else
     {
-        applyNewSubscriberCount(subscriberCount);
+        startPixelEffect(PixelEffect::Loss, 50, 4000);
     }
-    if (viewsChanged && interface.getMode() == VIEWCOUNT)
-    {
-        showViewCount();
-    }
-    drawHTTPIndicator(RGB565_LIME);
+    mp3.playTrackNumber(sound, currentVolume);
+}
+
+void playSubscriberDemo(int delta)
+{
+    playSubscriberEffect(delta > 0, delta > 1 && currentSubscriberCount < 1000);
 }
 
 void applyNewSubscriberCount(int newSubscriberCount)
 {
-    int sound;
-    if (newSubscriberCount != currentSubscriberCount)
+    if (newSubscriberCount == currentSubscriberCount)
     {
-        if (newSubscriberCount > currentSubscriberCount)
-        {
-            if (newSubscriberCount - currentSubscriberCount > 1 && currentSubscriberCount < 1000)
-            {
-                sound = soundTwoPlusSubscriber;
-            }
-            else
-            {
-                sound = soundGainingSubscriber[espRandomInRange(0,soundGainingSubscriberCount)];
-            }
-            currentSubscriberStatus = GAINING;
-            currentSubscriberCount = newSubscriberCount;
-        }
-        else
-        {
-            sound = soundLoosingSubscriber;
-            currentSubscriberStatus = LOOSING;
-            currentSubscriberCount = newSubscriberCount;
-        }
-        mp3.playTrackNumber(sound, currentVolume);
-        if (currentSubscriberStatus == GAINING)
-        {
-            showRainbowPixels();
-        }
-        else
-        {
-            showLoosingSubscriberPixels();
-        }
-        showSubscriberCount();
-        showCurrentSubscriberStatus();
+        return;
+    }
+    const bool gain = newSubscriberCount > currentSubscriberCount;
+    const bool multiple = gain && currentSubscriberCount < 1000 &&
+                          static_cast<int64_t>(newSubscriberCount) - currentSubscriberCount > 1;
+    currentSubscriberCount = newSubscriberCount;
+    currentSubscriberStatus = gain ? GAINING : LOOSING;
+    playSubscriberEffect(gain, multiple);
+    if (interface.getMode() == NORMAL)
+    {
+        showCurrentScreen();
     }
 }
 
@@ -645,29 +757,36 @@ bool parseYoutubeCount(JsonVariantConst value, int64_t &count)
 
 bool getYoutubeStatistics(const YoutubeSettings &settings, bool useSCTools, int &subscriberCount, int64_t &viewCount)
 {
-    NetworkClientSecure sctoolsClient;
+    NetworkClientSecure client;
+    client.setCACert(useSCTools ? sctoolsRootCertificates : youtubeRootCertificates);
+    client.setHandshakeTimeout(5);
+
     HTTPClient http;
-    bool started;
+    http.setConnectTimeout(5000);
+    http.setTimeout(5000);
+    // A direct stream on an HTTP/1.0 connection avoids buffering the whole reply.
+    http.useHTTP10(true);
+
+    String url;
     if (useSCTools)
     {
-        String url = "https://ests.sctools.org/api/get/channel/";
+        url = "https://ests.sctools.org/api/get/channel/";
         url += settings.channelId;
-        sctoolsClient.setCACert(sctoolsRootCertificates);
-        sctoolsClient.setHandshakeTimeout(5);
-        started = http.begin(sctoolsClient, url);
     }
     else
     {
-        String url = "https://youtube.googleapis.com/youtube/v3/channels?part=statistics&id=";
+        url = "https://youtube.googleapis.com/youtube/v3/channels?part=statistics&id=";
         url += settings.channelId;
-        url += "&fields=items/statistics/subscriberCount,items/statistics/viewCount&key=";
-        url += settings.apiKey;
-        started = http.begin(url);
+        url += "&fields=items/statistics/subscriberCount,items/statistics/viewCount";
     }
-    if (!started)
+    if (!http.begin(client, url))
     {
         Serial.println("Could not start the statistics request.");
         return false;
+    }
+    if (!useSCTools)
+    {
+        http.addHeader("X-Goog-Api-Key", settings.apiKey);
     }
 
     const int status = http.GET();
@@ -678,8 +797,20 @@ bool getYoutubeStatistics(const YoutubeSettings &settings, bool useSCTools, int 
         return false;
     }
 
+    JsonDocument filter;
+    if (useSCTools)
+    {
+        filter["info"]["id"] = true;
+        filter["stats"]["apiCount"] = true;
+        filter["stats"]["viewCount"] = true;
+    }
+    else
+    {
+        filter["items"][0]["statistics"]["subscriberCount"] = true;
+        filter["items"][0]["statistics"]["viewCount"] = true;
+    }
     JsonDocument doc;
-    const DeserializationError error = deserializeJson(doc, http.getString());
+    const DeserializationError error = deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter));
     http.end();
     if (error)
     {
