@@ -1,12 +1,18 @@
 #include <Adafruit_NeoPixel.h>  // Install with the library manager in the Arduino IDE - Build profile version 1.15.6
 #include <HTTPClient.h>         // Included with Espressif ESP32 Core - Build profile version 3.3.12
 #include <ArduinoJson.h>        // Install with the library manager in the Arduino IDE - Build profile version 7.4.3
+#include <NetworkClientSecure.h>
 #include <Preferences.h>        // Included with Espressif ESP32 Core - Build profile version 3.3.12
 #include <SimpleRotary.h>       // Install with the library manager in the Arduino IDE - Build profile version 1.1.3
+#include <cerrno>
+#include <climits>
+#include <cstdlib>
+#include <mutex>
 #include "counterWeb.h"
 #include <Arduino_GFX_Library.h> // GFX Library for Arduino - Build profile version 1.7.0
 #include "mp3tf16p.h"
 #include "scheduler.h"
+#include "sctools_certs.h"
 #include "interface.h"
 #include "darth_vader_helmet.h"
 #include "font/Aurebesh_Bold80pt7b.h"
@@ -67,7 +73,7 @@ constexpr uint16_t labelColor = 0x7BEF;
 constexpr uint16_t tacticalColor = 0x03E0;
 
 // Youtube Statistics
-int currentViewCount = -1;
+int64_t currentViewCount = -1;
 int currentSubscriberCount = -1;
 enum Subscriber_Status
 {
@@ -88,7 +94,62 @@ Preferences prefs;
 const char *volumePreference = "volume";
 const char *channelIdPreference = "channel_id";
 const char *apiKeyPreference = "api_key";
+const char *youtubeSettingsPreference = "stats_settings";
+std::mutex youtubeSettingsMutex;
 
+YoutubeSettings loadYoutubeSettings()
+{
+    std::lock_guard<std::mutex> lock(youtubeSettingsMutex);
+    // Devices configured before provider selection stored the channel and key separately.
+    if (!prefs.isKey(youtubeSettingsPreference))
+    {
+        return {prefs.getString(channelIdPreference), prefs.getString(apiKeyPreference), false};
+    }
+
+    JsonDocument doc;
+    if (deserializeJson(doc, prefs.getString(youtubeSettingsPreference)))
+    {
+        Serial.println("Could not read saved YouTube settings.");
+        return {};
+    }
+    return {doc["channel_id"] | "", doc["api_key"] | "", doc["use_sctools"] | false};
+}
+
+bool saveYoutubeSettings(const YoutubeSettings &settings)
+{
+    JsonDocument doc;
+    doc["channel_id"] = settings.channelId;
+    doc["api_key"] = settings.apiKey;
+    doc["use_sctools"] = settings.useSCTools;
+
+    String storedSettings;
+    if (doc.overflowed() || serializeJson(doc, storedSettings) != measureJson(doc))
+    {
+        return false;
+    }
+
+    // Keep the provider and its credentials together in one NVS entry.
+    std::lock_guard<std::mutex> lock(youtubeSettingsMutex);
+    return prefs.putString(youtubeSettingsPreference, storedSettings) == storedSettings.length();
+}
+
+bool isYoutubeChannelId(const String &channelId)
+{
+    if (channelId.length() != 24 || !channelId.startsWith("UC"))
+    {
+        return false;
+    }
+    for (size_t i = 2; i < channelId.length(); ++i)
+    {
+        char c = channelId[i];
+        if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+              (c >= '0' && c <= '9') || c == '-' || c == '_'))
+        {
+            return false;
+        }
+    }
+    return true;
+}
 
 void setup()
 {
@@ -104,12 +165,12 @@ void setup()
     drawCenteredText("Connect", labelBaseline, aurebeshText, labelColor);
     drawCenteredText("Wifi", valueBaseline, aurebeshText, labelColor);
     initWebServer();
-    getYoutubeStatistics(currentSubscriberCount);
+    fetchYoutubeStatistics();
     playDarthVadedBreathing();
 
     // Scheduled tasks in milliseconds
     scheduler.addTask(showRandomRoundPixels, 10000L);
-    scheduler.addTask(fetchSubscriberCount, 300000L);
+    scheduler.addTask(fetchYoutubeStatistics, 300000L);
     scheduler.addTask(playDarthVadedBreathing, 3600000L);
     scheduler.addTask(showFastRandomPixels, 950000L);
 
@@ -469,19 +530,43 @@ void playDarthVadedBreathing(void)
     showSubscriberCount();
 }
 
-// Youtube Statistics functions
-//
-void fetchSubscriberCount()
+void fetchYoutubeStatistics()
 {
+    static String lastChannelId;
+    static bool lastUsedSCTools = false;
+
+    const YoutubeSettings settings = loadYoutubeSettings();
     int subscriberCount;
-    if (getYoutubeStatistics(subscriberCount))
+    int64_t viewCount;
+    if (!getYoutubeStatistics(settings, subscriberCount, viewCount))
     {
-        applyNewSubscriberCount(subscriberCount);
+        drawHTTPIndicator(RGB565_RED);
+        return;
+    }
+
+    const bool viewsChanged = viewCount != currentViewCount;
+    currentViewCount = viewCount;
+    if (lastChannelId != settings.channelId || lastUsedSCTools != settings.useSCTools)
+    {
+        // The first reading from a channel or provider establishes its notification baseline.
+        lastChannelId = settings.channelId;
+        lastUsedSCTools = settings.useSCTools;
+        currentSubscriberCount = subscriberCount;
+        currentSubscriberStatus = NOCHANGE;
+        if (interface.getMode() == NORMAL)
+        {
+            showSubscriberCount();
+        }
     }
     else
     {
-        Serial.println("Failed to get subscriber count.");
+        applyNewSubscriberCount(subscriberCount);
     }
+    if (viewsChanged && interface.getMode() == VIEWCOUNT)
+    {
+        showViewCount();
+    }
+    drawHTTPIndicator(RGB565_LIME);
 }
 
 void applyNewSubscriberCount(int newSubscriberCount)
@@ -522,65 +607,95 @@ void applyNewSubscriberCount(int newSubscriberCount)
     }
 }
 
-// Google Youtube API calls
-bool getYoutubeStatistics(int &subscriberCount)
+bool parseYoutubeCount(JsonVariantConst value, int64_t &count)
 {
-    HTTPClient http;
-
-    String url = "https://youtube.googleapis.com/youtube/v3/channels?part=statistics";
-    url += "&id=";
-    url += prefs.getString(channelIdPreference);
-    url += "&fields=items/statistics/subscriberCount,items/statistics/viewCount";
-    url += "&key=";
-    url += prefs.getString(apiKeyPreference);
-
-    http.begin(url);
-    int httpResponseCode = http.GET();
-
-    // If the request was successful, httpResponseCode will be a number > 0
-    if (httpResponseCode > 0)
+    if (value.is<int64_t>())
     {
-        String response = http.getString();
-        DynamicJsonDocument doc(1024);
-        DeserializationError error = deserializeJson(doc, response);
+        count = value.as<int64_t>();
+        return count >= 0;
+    }
 
-        // Check for errors in deserialization
-        if (error)
-        {
-            Serial.println(F("deserializeJson() failed: "));
-            Serial.println(error.c_str());
-            http.end();
-            drawHTTPIndicator(RGB565_RED);
-            return false;
-        }
+    // YouTube returns decimal strings, while SCTools returns JSON integers.
+    const JsonString jsonDigits = value.as<JsonString>();
+    const char *digits = jsonDigits.c_str();
+    if (digits == nullptr || *digits < '0' || *digits > '9')
+    {
+        return false;
+    }
+    char *end = nullptr;
+    errno = 0;
+    count = std::strtoll(digits, &end, 10);
+    return errno != ERANGE && static_cast<size_t>(end - digits) == jsonDigits.size();
+}
 
-        JsonObject root = doc.as<JsonObject>();
+bool getYoutubeStatistics(const YoutubeSettings &settings, int &subscriberCount, int64_t &viewCount)
+{
+    if (!isYoutubeChannelId(settings.channelId) || (!settings.useSCTools && settings.apiKey.isEmpty()))
+    {
+        Serial.println("Configure a valid channel ID and the selected provider in YouTube settings.");
+        return false;
+    }
 
-        // Check if the JSON response contains the expected keys
-        if (root.containsKey("items") && root["items"].as<JsonArray>().size() > 0 &&
-            root["items"][0].as<JsonObject>().containsKey("statistics") &&
-            root["items"][0]["statistics"].as<JsonObject>().containsKey("subscriberCount"))
-        {
-            subscriberCount = root["items"][0]["statistics"]["subscriberCount"].as<int>();
-            currentViewCount = root["items"][0]["statistics"]["viewCount"].as<int>();
-            http.end();
-            drawHTTPIndicator(RGB565_LIME);
-            return true;
-        }
-        else
-        {
-            Serial.println("JSON response did not contain expected keys.");
-            http.end();
-            drawHTTPIndicator(RGB565_RED);
-            return false;
-        }
+    NetworkClientSecure sctoolsClient;
+    HTTPClient http;
+    bool started;
+    if (settings.useSCTools)
+    {
+        String url = "https://ests.sctools.org/api/get/channel/";
+        url += settings.channelId;
+        sctoolsClient.setCACert(sctoolsRootCertificates);
+        sctoolsClient.setHandshakeTimeout(5);
+        started = http.begin(sctoolsClient, url);
     }
     else
     {
-        Serial.print("Error on sending request: ");
-        Serial.println(httpResponseCode);
-        http.end();
-        drawHTTPIndicator(RGB565_RED);
+        String url = "https://youtube.googleapis.com/youtube/v3/channels?part=statistics&id=";
+        url += settings.channelId;
+        url += "&fields=items/statistics/subscriberCount,items/statistics/viewCount&key=";
+        url += settings.apiKey;
+        started = http.begin(url);
+    }
+    if (!started)
+    {
+        Serial.println("Could not start the statistics request.");
         return false;
     }
+
+    const int status = http.GET();
+    if (status != HTTP_CODE_OK)
+    {
+        Serial.printf("Statistics request failed (HTTP %d).\n", status);
+        http.end();
+        return false;
+    }
+
+    JsonDocument doc;
+    const DeserializationError error = deserializeJson(doc, http.getString());
+    http.end();
+    if (error)
+    {
+        Serial.printf("Could not read statistics response: %s\n", error.c_str());
+        return false;
+    }
+    if (settings.useSCTools && settings.channelId != (doc["info"]["id"] | ""))
+    {
+        Serial.println("SCTools response did not identify the requested channel.");
+        return false;
+    }
+
+    const JsonObjectConst stats = settings.useSCTools
+        ? doc["stats"].as<JsonObjectConst>()
+        : doc["items"][0]["statistics"].as<JsonObjectConst>();
+    int64_t parsedSubscribers;
+    int64_t parsedViews;
+    if (!parseYoutubeCount(stats[settings.useSCTools ? "apiCount" : "subscriberCount"], parsedSubscribers) ||
+        parsedSubscribers > INT_MAX || !parseYoutubeCount(stats["viewCount"], parsedViews))
+    {
+        Serial.println("Statistics response did not contain valid subscriber and view counts.");
+        return false;
+    }
+
+    subscriberCount = static_cast<int>(parsedSubscribers);
+    viewCount = parsedViews;
+    return true;
 }

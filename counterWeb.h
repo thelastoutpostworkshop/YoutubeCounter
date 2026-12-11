@@ -49,7 +49,7 @@ const char *css = "<style>\
                       font-weight: bold;\
                       font-size: 25px;\
                     }\
-                    input[type=\"text\"] {\
+                    input[type=\"text\"], input[type=\"password\"], select {\
                       background-color: #f3f3f3;\
                       border: 1px solid #ccc;\
                       padding: 10px;\
@@ -163,9 +163,16 @@ void playDarthVadedBreathing(void);
 void applyNewSubscriberCount(int);
 void showFastRandomPixels(void);
 extern int currentSubscriberCount;
-extern Preferences prefs;
-extern const char *channelIdPreference;
-extern const char *apiKeyPreference;
+struct YoutubeSettings
+{
+    String channelId;
+    String apiKey;
+    bool useSCTools = false;
+};
+
+YoutubeSettings loadYoutubeSettings();
+bool saveYoutubeSettings(const YoutubeSettings &settings);
+bool isYoutubeChannelId(const String &channelId);
 
 // Fetch commands name, route and handling function to be called
 Command fetchCommands[] = {
@@ -258,22 +265,50 @@ void handleHello(void)
     server.send(200, "text/html", body);
 }
 
+String escapeHtmlAttribute(String value)
+{
+    value.replace("&", "&amp;");
+    value.replace("<", "&lt;");
+    value.replace(">", "&gt;");
+    value.replace("'", "&#39;");
+    value.replace("\"", "&quot;");
+    return value;
+}
+
 void handleConfigureYoutubeSettings(void)
 {
     server.sendHeader("Connection", "close");
 
+    const YoutubeSettings settings = loadYoutubeSettings();
     String html = css;
     html += "<form action='";
     html += saveYoutubeSettingsEndpoint;
-    html += "' method=\"post\">\
-                       <label class='label'>Channel ID:</label><br>\
-                       <input type=\"text\" name=\"channel_id\" size=\"50\">\
-                       <br>\
-                       <label class='label'>API Key:</label><br>\
-                       <input type=\"text\" name=\"api_key\" size=\"50\">\
-                       <br><br>\
-                       <input type=\"submit\" value=\"Submit\">\
-                     </form>";
+    html += "' method='post'>"
+            "<label class='label' for='provider'>Statistics source</label><br>"
+            "<select id='provider' name='provider'>"
+            "<option value='youtube'";
+    html += settings.useSCTools ? "" : " selected";
+    html += ">YouTube Data API</option><option value='sctools'";
+    html += settings.useSCTools ? " selected" : "";
+    html += ">SCTools (no API key)</option></select><br>"
+            "<label class='label' for='channel_id'>Channel ID</label><br>"
+            "<input type='text' id='channel_id' name='channel_id' value='";
+    html += escapeHtmlAttribute(settings.channelId);
+    html += "' required><br><div id='api-key-setting'";
+    html += settings.useSCTools ? " hidden" : "";
+    html += "><label class='label' for='api_key'>API key</label><br>"
+            "<input type='password' id='api_key' name='api_key' autocomplete='new-password'";
+    html += settings.useSCTools ? " disabled" : "";
+    html += "><br><small>Leave blank to keep the saved key.</small></div>"
+            "<input type='submit' value='Save settings'></form>"
+            "<script>"
+            "const provider = document.getElementById('provider');"
+            "provider.addEventListener('change', () => {"
+            "    const keyless = provider.value === 'sctools';"
+            "    document.getElementById('api-key-setting').hidden = keyless;"
+            "    document.getElementById('api_key').disabled = keyless;"
+            "});"
+            "</script>";
     server.send(200, "text/html", html);
 }
 
@@ -385,20 +420,48 @@ void setupCommands(void)
             }
         });
 
-    // Handling configuration of youtube settings
     server.on(saveYoutubeSettingsEndpoint, HTTP_POST, []()
               {
-    if (server.hasArg("channel_id") && server.hasArg("api_key")) {
-      String channelId = server.arg("channel_id");
-      String apiKey = server.arg("api_key");
+                  const String provider = server.hasArg("provider") ? server.arg("provider") : String("youtube");
+                  if (provider != "youtube" && provider != "sctools")
+                  {
+                      server.send(400, "text/plain", "Choose a valid statistics source.");
+                      return;
+                  }
 
-      prefs.putString(channelIdPreference,channelId);
-      prefs.putString(apiKeyPreference,apiKey);
-      
-      server.send(200, "text/plain", "Data stored successfully.");
-    } else {
-      server.send(400, "text/plain", "Missing data in request.");
-    } });
+                  YoutubeSettings settings = loadYoutubeSettings();
+                  settings.channelId = server.arg("channel_id");
+                  settings.channelId.trim();
+                  if (!isYoutubeChannelId(settings.channelId))
+                  {
+                      server.send(400, "text/plain", "Enter a valid YouTube channel ID starting with UC.");
+                      return;
+                  }
+
+                  settings.useSCTools = provider == "sctools";
+                  if (!settings.useSCTools)
+                  {
+                      String apiKey = server.arg("api_key");
+                      apiKey.trim();
+                      if (!apiKey.isEmpty())
+                      {
+                          settings.apiKey = apiKey;
+                      }
+                      if (settings.apiKey.isEmpty())
+                      {
+                          server.send(400, "text/plain", "Enter an API key for the YouTube Data API.");
+                          return;
+                      }
+                  }
+
+                  if (!saveYoutubeSettings(settings))
+                  {
+                      server.send(500, "text/plain", "Could not save the YouTube settings.");
+                      return;
+                  }
+
+                  server.send(200, "text/plain", "Settings saved. The next scheduled refresh is within five minutes.");
+              });
 }
 
 void initWebServer()
