@@ -7,6 +7,5 @@ profiles:
     libraries:
       - Adafruit NeoPixel (1.15.6)
       - ArduinoJson (7.4.3)
-      - DFRobotDFPlayerMini (1.0.6)
       - GFX Library for Arduino (1.7.0)
       - SimpleRotary (1.1.3)

@@ -219,14 +219,14 @@ void readInterfaceThroughRotaryEncoder(void)
                     drawCenteredText(String(currentVolume), valueBaseline, aurebeshText, RGB565_BLACK);
                     incrementVolume();
                     drawCenteredText(String(currentVolume), valueBaseline, aurebeshText, counterColor);
-                    mp3.playTrackNumber(volumeChangeFeedback, currentVolume, false);
+                    mp3.playTrackNumber(volumeChangeFeedback, currentVolume);
                     interface.resetTime();
                     break;
                 case 2:
                     drawCenteredText(String(currentVolume), valueBaseline, aurebeshText, RGB565_BLACK);
                     decrementVolume();
                     drawCenteredText(String(currentVolume), valueBaseline, aurebeshText, counterColor);
-                    mp3.playTrackNumber(volumeChangeFeedback, currentVolume, false);
+                    mp3.playTrackNumber(volumeChangeFeedback, currentVolume);
                     interface.resetTime();
                     break;
                 }
@@ -435,7 +435,7 @@ void playDarthVadedBreathing(void)
     const uint8_t *helmet = darth_vader_helmet;
     tft.drawBitmap((tft.width() - 344) / 2, 0, helmet, 344, 320, RGB565_RED, RGB565_BLACK);
 
-    mp3.playTrackNumber(darthVaderBreathingSound, currentVolume, false);
+    mp3.playTrackNumber(darthVaderBreathingSound, currentVolume);
     delay(500);
     for (int i = 0; i < 2; i++)
     {
@@ -508,7 +508,7 @@ void applyNewSubscriberCount(int newSubscriberCount)
             currentSubscriberStatus = LOOSING;
             currentSubscriberCount = newSubscriberCount;
         }
-        mp3.playTrackNumber(sound, currentVolume, false);
+        mp3.playTrackNumber(sound, currentVolume);
         if (currentSubscriberStatus == GAINING)
         {
             showRainbowPixels();

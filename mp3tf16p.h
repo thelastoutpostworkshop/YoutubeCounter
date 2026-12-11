@@ -1,164 +1,71 @@
-// Class Helper for the DFRobotDFPlayerMini library
-//
-#include "DFRobotDFPlayerMini.h"
+#pragma once
 
-#define MP3_ERROR_ONLY 1
-#define MP3_ALL_MESSAGE 2
+#include <Arduino.h>
 
 class MP3Player
 {
-private:
-    void statusOnSerial(uint8_t type, int value);
-    void waitPlayIsTerminated(void);
-    int p_RX;
-    int p_TX;
-
 public:
-    DFRobotDFPlayerMini player;
-    MP3Player(int RX, int TX);
-    ~MP3Player();
-    void playTrackNumber(int trackNumber, int volume, boolean waitPlayTerminated = true);
-    boolean playCompleted(void);
-    void initialize(void);
-    int serialPrintStatus(int errorOnly);
+    MP3Player(int rxPin, int txPin) : rxPin(rxPin), txPin(txPin)
+    {
+    }
+
+    void initialize()
+    {
+        Serial2.begin(9600, SERIAL_8N1, rxPin, txPin);
+        waitStartedAt = millis();
+        minimumWaitMs = mediaStartupMs;
+        Serial.println(F("DFPlayer UART configured."));
+    }
+
+    void playTrackNumber(int trackNumber, int volume)
+    {
+        if (trackNumber < 0 || trackNumber > UINT16_MAX)
+        {
+            return;
+        }
+
+        sendCommand(setVolumeCommand, constrain(volume, 0, 30));
+        sendCommand(playTrackCommand, static_cast<uint16_t>(trackNumber));
+    }
+
+private:
+    // Give the module time to scan its media while the rest of setup runs.
+    static constexpr uint32_t mediaStartupMs = 3000;
+    static constexpr uint32_t commandGapMs = 50;
+    static constexpr uint8_t setVolumeCommand = 0x06;
+    static constexpr uint8_t playTrackCommand = 0x03;
+
+    int rxPin;
+    int txPin;
+    uint32_t waitStartedAt = 0;
+    uint32_t minimumWaitMs = mediaStartupMs;
+
+    void sendCommand(uint8_t command, uint16_t value)
+    {
+        const uint32_t elapsed = static_cast<uint32_t>(millis()) - waitStartedAt;
+        if (elapsed < minimumWaitMs)
+        {
+            delay(minimumWaitMs - elapsed);
+        }
+
+        // The feedback byte is zero, so sending a command requires no reply.
+        uint8_t frame[] = {
+            0x7E, 0xFF, 0x06, command, 0x00,
+            static_cast<uint8_t>(value >> 8), static_cast<uint8_t>(value),
+            0, 0, 0xEF
+        };
+
+        // The checksum is the negated sum from the version through the parameter.
+        uint16_t checksum = 0;
+        for (size_t i = 1; i < 7; ++i)
+        {
+            checksum -= frame[i];
+        }
+        frame[7] = static_cast<uint8_t>(checksum >> 8);
+        frame[8] = static_cast<uint8_t>(checksum);
+        Serial2.write(frame, sizeof(frame));
+
+        waitStartedAt = millis();
+        minimumWaitMs = commandGapMs;
+    }
 };
-
-MP3Player::MP3Player(int RX, int TX)
-{
-    p_TX = TX;
-    p_RX = RX;
-}
-
-MP3Player::~MP3Player()
-{
-}
-
-void MP3Player::initialize(void)
-{
-
-    Serial2.begin(9600, SERIAL_8N1, p_RX, p_TX);
-    Serial.println(F("Initializing MP3Player ..."));
-
-    if (!player.begin(Serial2, true, false))
-    {
-        Serial.println(F("Unable to begin:"));
-        Serial.println(F("1.Please recheck the connection!"));
-        Serial.println(F("2.Please insert the SD card!"));
-        return;
-    }
-    player.volume(10);
-    Serial.println(F("MP3Player online."));
-}
-
-void MP3Player::playTrackNumber(int trackNumber, int volume, boolean waitPlayTerminated)
-{
-    player.volume(volume);
-    player.play(trackNumber);
-    if (waitPlayTerminated)
-    {
-        waitPlayIsTerminated();
-    }
-}
-
-void MP3Player::waitPlayIsTerminated(void)
-{
-    while (!playCompleted())
-    {
-    }
-}
-
-boolean MP3Player::playCompleted(void)
-{
-    if (player.available())
-    {
-        return player.readType() == DFPlayerPlayFinished;
-    }
-    return false;
-}
-
-// Print the detail message from DFPlayer to handle different errors and states.
-int MP3Player::serialPrintStatus(int verbose)
-{
-    if (player.available())
-    {
-        uint8_t type = player.readType();
-        int value = player.read();
-        if (verbose == MP3_ERROR_ONLY)
-        {
-            if (type == DFPlayerError)
-            {
-                statusOnSerial(type, value);
-            }
-        }
-        else
-        {
-            statusOnSerial(type, value);
-        }
-        if (type == DFPlayerError)
-        {
-            return value;
-        }
-        else
-        {
-            return 0;
-        }
-    }
-}
-
-void MP3Player::statusOnSerial(uint8_t type, int value)
-{
-    switch (type)
-    {
-    case TimeOut:
-        Serial.println(F("Time Out!"));
-        break;
-    case WrongStack:
-        Serial.println(F("Stack Wrong!"));
-        break;
-    case DFPlayerCardInserted:
-        Serial.println(F("Card Inserted!"));
-        break;
-    case DFPlayerCardRemoved:
-        Serial.println(F("Card Removed!"));
-        break;
-    case DFPlayerCardOnline:
-        Serial.println(F("Card Online!"));
-        break;
-    case DFPlayerPlayFinished:
-        Serial.print(F("Number:"));
-        Serial.print(value);
-        Serial.println(F(" Play Finished!"));
-        break;
-    case DFPlayerError:
-        Serial.print(F("DFPlayerError:"));
-        switch (value)
-        {
-        case Busy:
-            Serial.println(F("Card not found"));
-            break;
-        case Sleeping:
-            Serial.println(F("Sleeping"));
-            break;
-        case SerialWrongStack:
-            Serial.println(F("Get Wrong Stack"));
-            break;
-        case CheckSumNotMatch:
-            Serial.println(F("Check Sum Not Match"));
-            break;
-        case FileIndexOut:
-            Serial.println(F("File Index Out of Bound"));
-            break;
-        case FileMismatch:
-            Serial.println(F("Cannot Find File"));
-            break;
-        case Advertise:
-            Serial.println(F("In Advertise"));
-            break;
-        default:
-            break;
-        }
-        break;
-    default:
-        break;
-    }
-}
