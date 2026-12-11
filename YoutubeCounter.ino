@@ -536,9 +536,24 @@ void fetchYoutubeStatistics()
     static bool lastUsedSCTools = false;
 
     const YoutubeSettings settings = loadYoutubeSettings();
+    if (!isYoutubeChannelId(settings.channelId))
+    {
+        Serial.println("Configure a valid channel ID in YouTube settings.");
+        drawHTTPIndicator(RGB565_RED);
+        return;
+    }
+
     int subscriberCount;
     int64_t viewCount;
-    if (!getYoutubeStatistics(settings, subscriberCount, viewCount))
+    bool useSCTools = settings.useSCTools || settings.apiKey.isEmpty();
+    bool fetched = getYoutubeStatistics(settings, useSCTools, subscriberCount, viewCount);
+    if (!fetched && !useSCTools)
+    {
+        Serial.println("YouTube Data API request failed. Trying SCTools.");
+        useSCTools = true;
+        fetched = getYoutubeStatistics(settings, useSCTools, subscriberCount, viewCount);
+    }
+    if (!fetched)
     {
         drawHTTPIndicator(RGB565_RED);
         return;
@@ -546,11 +561,11 @@ void fetchYoutubeStatistics()
 
     const bool viewsChanged = viewCount != currentViewCount;
     currentViewCount = viewCount;
-    if (lastChannelId != settings.channelId || lastUsedSCTools != settings.useSCTools)
+    if (lastChannelId != settings.channelId || lastUsedSCTools != useSCTools)
     {
         // The first reading from a channel or provider establishes its notification baseline.
         lastChannelId = settings.channelId;
-        lastUsedSCTools = settings.useSCTools;
+        lastUsedSCTools = useSCTools;
         currentSubscriberCount = subscriberCount;
         currentSubscriberStatus = NOCHANGE;
         if (interface.getMode() == NORMAL)
@@ -628,18 +643,12 @@ bool parseYoutubeCount(JsonVariantConst value, int64_t &count)
     return errno != ERANGE && static_cast<size_t>(end - digits) == jsonDigits.size();
 }
 
-bool getYoutubeStatistics(const YoutubeSettings &settings, int &subscriberCount, int64_t &viewCount)
+bool getYoutubeStatistics(const YoutubeSettings &settings, bool useSCTools, int &subscriberCount, int64_t &viewCount)
 {
-    if (!isYoutubeChannelId(settings.channelId) || (!settings.useSCTools && settings.apiKey.isEmpty()))
-    {
-        Serial.println("Configure a valid channel ID and the selected provider in YouTube settings.");
-        return false;
-    }
-
     NetworkClientSecure sctoolsClient;
     HTTPClient http;
     bool started;
-    if (settings.useSCTools)
+    if (useSCTools)
     {
         String url = "https://ests.sctools.org/api/get/channel/";
         url += settings.channelId;
@@ -677,18 +686,18 @@ bool getYoutubeStatistics(const YoutubeSettings &settings, int &subscriberCount,
         Serial.printf("Could not read statistics response: %s\n", error.c_str());
         return false;
     }
-    if (settings.useSCTools && settings.channelId != (doc["info"]["id"] | ""))
+    if (useSCTools && settings.channelId != (doc["info"]["id"] | ""))
     {
         Serial.println("SCTools response did not identify the requested channel.");
         return false;
     }
 
-    const JsonObjectConst stats = settings.useSCTools
+    const JsonObjectConst stats = useSCTools
         ? doc["stats"].as<JsonObjectConst>()
         : doc["items"][0]["statistics"].as<JsonObjectConst>();
     int64_t parsedSubscribers;
     int64_t parsedViews;
-    if (!parseYoutubeCount(stats[settings.useSCTools ? "apiCount" : "subscriberCount"], parsedSubscribers) ||
+    if (!parseYoutubeCount(stats[useSCTools ? "apiCount" : "subscriberCount"], parsedSubscribers) ||
         parsedSubscribers > INT_MAX || !parseYoutubeCount(stats["viewCount"], parsedViews))
     {
         Serial.println("Statistics response did not contain valid subscriber and view counts.");

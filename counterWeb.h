@@ -288,7 +288,7 @@ void handleConfigureYoutubeSettings(void)
             "<select id='provider' name='provider'>"
             "<option value='youtube'";
     html += settings.useSCTools ? "" : " selected";
-    html += ">YouTube Data API</option><option value='sctools'";
+    html += ">YouTube with SCTools fallback</option><option value='sctools'";
     html += settings.useSCTools ? " selected" : "";
     html += ">SCTools (no API key)</option></select><br>"
             "<label class='label' for='channel_id'>Channel ID</label><br>"
@@ -299,7 +299,7 @@ void handleConfigureYoutubeSettings(void)
     html += "><label class='label' for='api_key'>API key</label><br>"
             "<input type='password' id='api_key' name='api_key' autocomplete='new-password'";
     html += settings.useSCTools ? " disabled" : "";
-    html += "><br><small>Leave blank to keep the saved key.</small></div>"
+    html += "><br><small>Leave blank to keep your saved key. The counter uses SCTools if no key is saved.</small></div>"
             "<input type='submit' value='Save settings'></form>"
             "<script>"
             "const provider = document.getElementById('provider');"
@@ -446,11 +446,6 @@ void setupCommands(void)
                       if (!apiKey.isEmpty())
                       {
                           settings.apiKey = apiKey;
-                      }
-                      if (settings.apiKey.isEmpty())
-                      {
-                          server.send(400, "text/plain", "Enter an API key for the YouTube Data API.");
-                          return;
                       }
                   }
 
