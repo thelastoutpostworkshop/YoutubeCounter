@@ -28,10 +28,11 @@ public:
         if (resetPending)
         {
             // The ESP32 reset button can leave the DFPlayer powered.
-            Serial.println(F("Resetting DFPlayer before first playback."));
+            sendCommand(setVolumeCommand, 0);
             sendCommand(resetModuleCommand, 0);
             minimumWaitMs = mediaStartupMs;
             resetPending = false;
+            Serial.println(F("DFPlayer reset requested before first playback."));
         }
 
         sendCommand(setVolumeCommand, constrain(volume, 0, 30));
