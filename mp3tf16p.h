@@ -14,6 +14,7 @@ public:
         Serial2.begin(9600, SERIAL_8N1, rxPin, txPin);
         waitStartedAt = millis();
         minimumWaitMs = mediaStartupMs;
+        resetPending = true;
         Serial.println(Serial2 ? F("DFPlayer UART configured.") : F("DFPlayer UART configuration failed."));
     }
 
@@ -24,21 +25,32 @@ public:
             return;
         }
 
+        if (resetPending)
+        {
+            // The ESP32 reset button can leave the DFPlayer powered.
+            Serial.println(F("Resetting DFPlayer before first playback."));
+            sendCommand(resetModuleCommand, 0);
+            minimumWaitMs = mediaStartupMs;
+            resetPending = false;
+        }
+
         sendCommand(setVolumeCommand, constrain(volume, 0, 30));
         sendCommand(playTrackCommand, static_cast<uint16_t>(trackNumber));
     }
 
 private:
-    // Give the module time to scan its media while the rest of setup runs.
+    // Give the module time to scan its media after power-on or a reset.
     static constexpr uint32_t mediaStartupMs = 3000;
     static constexpr uint32_t commandGapMs = 50;
     static constexpr uint8_t setVolumeCommand = 0x06;
+    static constexpr uint8_t resetModuleCommand = 0x0C;
     static constexpr uint8_t playTrackCommand = 0x03;
 
     int rxPin;
     int txPin;
     uint32_t waitStartedAt = 0;
     uint32_t minimumWaitMs = mediaStartupMs;
+    bool resetPending = true;
 
     void sendCommand(uint8_t command, uint16_t value)
     {
