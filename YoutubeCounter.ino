@@ -196,12 +196,19 @@ bool isYoutubeApiKey(const String &apiKey)
 void setup()
 {
     Serial.begin(115200);
+    Serial.println("Starting YouTube Counter.");
 
+    Serial.println("Initializing LEDs and display...");
     initPixels();
     initDisplay();
+    Serial.println("Initializing audio...");
     mp3.initialize();
 
-    prefs.begin("youtube");
+    Serial.println("Loading saved settings...");
+    if (!prefs.begin("youtube"))
+    {
+        Serial.println("Could not open saved settings.");
+    }
     const int storedVolume = prefs.getInt(volumePreference, 15);
     savedVolume = currentVolume = constrain(storedVolume, 0, 30);
 

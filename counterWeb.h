@@ -77,6 +77,7 @@ const char *css = "<style>\
 
 const char *uploadEndpoint = "/upload";
 const char *uploadCodeHeader = "X-Upload-Code";
+const char *youtubeSettingsEndpoint = "/youtube_settings";
 const char *saveYoutubeSettingsEndpoint = "/save_youtube_settings";
 
 using WebCommand = void (*)();
@@ -188,7 +189,9 @@ void handleHello()
     }
     html += "</div><div class='column right'><h1>Settings</h1>"
             "<form action='/update'><button>Upload code</button></form>"
-            "<form action='/youtube_settings'><button>YouTube settings</button></form></div>"
+            "<form action='";
+    html += youtubeSettingsEndpoint;
+    html += "'><button>YouTube settings</button></form></div>"
             "<script>"
             "const statusText = document.getElementById('command-status');"
             "document.querySelectorAll('[data-command]').forEach(button => {"
@@ -475,7 +478,7 @@ void initWebServer()
     server.collectHeaders(headers, sizeof(headers) / sizeof(headers[0]));
     server.on("/", HTTP_GET, handleHello);
     server.on("/update", HTTP_GET, handleUpdate);
-    server.on("/youtube_settings", HTTP_GET, handleConfigureYoutubeSettings);
+    server.on(youtubeSettingsEndpoint, HTTP_GET, handleConfigureYoutubeSettings);
     for (const Command &command : webCommands)
     {
         server.on(command.endpoint, HTTP_POST, [handler = command.handler] { queueWebCommand(handler); });
@@ -486,6 +489,7 @@ void initWebServer()
 
     WiFi.mode(WIFI_STA);
     WiFi.setAutoReconnect(true);
+    Serial.println("Connecting to Wi-Fi...");
     WiFi.begin(ssid, password);
 }
 
@@ -504,6 +508,7 @@ void serviceWebServer()
                 mdnsRunning = false;
             }
             serverRunning = false;
+            Serial.println("Wi-Fi disconnected. Waiting to reconnect...");
         }
         return;
     }
@@ -513,8 +518,12 @@ void serviceWebServer()
         mdnsRunning = MDNS.begin(hostName);
         server.begin();
         serverRunning = true;
-        Serial.print("HTTP server started at ");
-        Serial.println(WiFi.localIP());
+        Serial.println("Wi-Fi connected. Open YouTube settings in a browser on the same network.");
+        if (mdnsRunning)
+        {
+            Serial.printf("http://%s.local%s\n", hostName, youtubeSettingsEndpoint);
+        }
+        Serial.printf("http://%s%s\n", WiFi.localIP().toString().c_str(), youtubeSettingsEndpoint);
     }
 
     server.handleClient();

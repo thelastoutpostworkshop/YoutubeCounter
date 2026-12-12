@@ -45,10 +45,19 @@ https://youtu.be/-R0lFGUW06M
 4. Open `YoutubeCounter.ino`. In **Tools**, select **ESP32 Dev Module** and your USB port. Check that **Flash Mode** is **QIO**, **Flash Frequency** is **80MHz**, **Flash Size** is **4MB (32Mb)**, and **Partition Scheme** is **Default 4MB with spiffs (1.2MB APP/1.5MB SPIFFS)**. Use the board defaults for the remaining options.
 5. Click **Upload**. [Arduino upload guide](https://support.arduino.cc/hc/en-us/articles/4733418441116-Upload-a-sketch-in-Arduino-IDE)
 
+### Open the Serial Monitor
+
+After uploading, keep the ESP32 connected over USB and open the monitor for your tool.
+
+- **Arduino Maker Workshop**. In VS Code, open **Terminal → New Terminal**, then select the **Serial Monitor** tab. Choose the ESP32's USB port and **115200 baud**, then click **Start Monitoring**. [Serial Monitor guide](https://marketplace.visualstudio.com/items?itemName=ms-vscode.vscode-serial-monitor)
+- **Arduino IDE**. Open **Tools → Serial Monitor** and select **115200 baud**. [Arduino Serial Monitor guide](https://docs.arduino.cc/software/ide-v2/tutorials/ide-v2-serial-monitor)
+
+Press the ESP32's reset button if you missed the startup messages. The monitor prints the configuration URL when the device connects to Wi-Fi.
+
 ### Connect your YouTube channel
 
-1. From a phone or computer on the same network, open [youtube.local](http://youtube.local/). If the address does not resolve, open the IP address printed in the serial monitor at **115200 baud**.
-2. Open **YouTube settings** and paste your channel ID, which starts with `UC`. [Find your YouTube channel ID](https://support.google.com/youtube/answer/3250431?hl=en)
+1. From a phone or computer on the same network, open [youtube.local/youtube_settings](http://youtube.local/youtube_settings). If the address does not resolve, open the IP-based configuration URL printed in the Serial Monitor.
+2. Paste your channel ID, which starts with `UC`. [Find your YouTube channel ID](https://support.google.com/youtube/answer/3250431?hl=en)
 3. Pick a statistics source and select **Save settings**.
 
    - **SCTools (no API key)** is the simplest setup. It supplies both subscriber and total view counts.
